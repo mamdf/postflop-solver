@@ -2030,3 +2030,85 @@ fn isomorphism_off_cannot_be_saved() {
     let _ = std::fs::remove_file(&path);
     assert!(err.is_err());
 }
+
+/// River game where OOP never checks AA. Hands: OOP [QQ, AA], IP [KK].
+fn solved_river_with_unchecked_aces() -> PostFlopGame {
+    let card_config = CardConfig {
+        range: ["AsAh,QsQh".parse().unwrap(), "KsKh".parse().unwrap()],
+        flop: flop_from_str("2s3h4d").unwrap(),
+        turn: card_from_str("6c").unwrap(),
+        river: card_from_str("7c").unwrap(),
+    };
+    let sizes = || ("50%", "a").try_into().unwrap();
+    let tree_config = TreeConfig {
+        initial_state: BoardState::River,
+        starting_pot: 20,
+        effective_stack: 100,
+        river_bet_sizes: [sizes(), sizes()],
+        ..Default::default()
+    };
+    let action_tree = ActionTree::new(tree_config).unwrap();
+    let mut game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+    game.allocate_memory(false);
+    // rows [check, bet 10]
+    game.lock_current_strategy(&[0.5, 0.0, 0.5, 1.0]);
+    solve(&mut game, 10, 0.0, false);
+    game
+}
+
+fn play_line(game: &mut PostFlopGame, line: &[Action]) {
+    game.back_to_root();
+    for action in line {
+        let index = game.available_actions().iter().position(|a| a == action);
+        game.play(index.unwrap());
+    }
+    game.cache_normalized_weights();
+}
+
+/// Applies `expected_values_detail`'s normalization to the counterfactual values.
+fn normalized_cfvalues(game: &PostFlopGame) -> Vec<f32> {
+    let player = game.current_player();
+    let num_hands = game.num_private_hands(player);
+    // The pot offset is the actor's own bet.
+    let own_bet = game.total_bet_amount()[player];
+    let offset = game.tree_config.starting_pot as f32 * 0.5 + own_bet as f32;
+    let actions = game.available_actions();
+    let mut ret = game.counterfactual_values_detail(player);
+    for (action, row) in ret.chunks_exact_mut(num_hands).enumerate() {
+        for (h, v) in row.iter_mut().enumerate() {
+            let (w_raw, w_normalized) =
+                (game.weights[player][h], game.normalized_weights[player][h]);
+            if w_normalized == 0.0 || actions[action] == Action::Fold {
+                *v = 0.0;
+            } else {
+                *v *= game.num_combinations as f32 * (w_raw / w_normalized);
+                *v += offset;
+            }
+        }
+    }
+    ret
+}
+
+#[test]
+fn counterfactual_values_detail_normalize_to_expected_values_detail() {
+    let mut game = solved_river_with_unchecked_aces();
+    let (aa, call) = (1, 1);
+
+    play_line(&mut game, &[Action::Check, Action::Bet(10)]);
+    let ev = game.expected_values_detail(0);
+    assert_eq!(normalized_cfvalues(&game), ev);
+    assert_eq!(game.normalized_weights[0][aa], 0.0);
+    assert_eq!(ev[call * 2 + aa], 0.0);
+    assert!(game.counterfactual_values_detail(0)[call * 2 + aa] > 0.0);
+
+    play_line(&mut game, &[Action::Bet(10), Action::AllIn(100)]);
+    assert_eq!(game.total_bet_amount()[0], 10);
+    assert_eq!(normalized_cfvalues(&game), game.expected_values_detail(0));
+}
+
+#[test]
+#[should_panic(expected = "only for the current player")]
+fn counterfactual_values_detail_refuses_the_other_player() {
+    let game = solved_river_with_unchecked_aces();
+    game.counterfactual_values_detail(1);
+}

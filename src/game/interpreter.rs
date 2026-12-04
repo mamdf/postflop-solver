@@ -815,6 +815,43 @@ impl PostFlopGame {
         self.expected_values_detail_impl(player, true, false)
     }
 
+    /// Returns the stored counterfactual value of each action of each private hand of the current
+    /// player, laid out as [`expected_values_detail`].
+    ///
+    /// These are the raw values that [`expected_values_detail`] normalizes: the opponent's reach
+    /// is inside them and the player's own reach is not, so a hand the player never reaches still
+    /// has its value. [`expected_values_detail`] divides them by the opponent's compatible reach and
+    /// adds the pot offset.
+    ///
+    /// Panics if the game is not solved, or if the current node is terminal, a chance node or
+    /// another player's node: other nodes store other quantities.
+    ///
+    /// [`expected_values_detail`]: #method.expected_values_detail
+    pub fn counterfactual_values_detail(&self, player: usize) -> Vec<f32> {
+        if self.state != State::Solved {
+            panic!("Game is not solved");
+        }
+
+        if self.is_terminal_node() || self.is_chance_node() || player != self.current_player() {
+            panic!("Counterfactual values are served only for the current player");
+        }
+
+        let num_hands = self.num_private_hands(player);
+        let mut ret = self.stored_action_cfvalues();
+        ret.chunks_exact_mut(num_hands)
+            .for_each(|row| self.apply_swap(row, player, false));
+        ret
+    }
+
+    fn stored_action_cfvalues(&self) -> Vec<f32> {
+        let node = self.node();
+        if self.is_compression_enabled {
+            decode_signed_slice(node.cfvalues_compressed(), node.cfvalue_scale())
+        } else {
+            node.cfvalues().to_vec()
+        }
+    }
+
     fn expected_values_detail_impl(
         &self,
         player: usize,
@@ -874,13 +911,7 @@ impl PostFlopGame {
             }
         } else if player == self.current_player() {
             have_actions = true;
-            if self.is_compression_enabled {
-                let slice = node.cfvalues_compressed();
-                let scale = node.cfvalue_scale();
-                decode_signed_slice(slice, scale)
-            } else {
-                node.cfvalues().to_vec()
-            }
+            self.stored_action_cfvalues()
         } else {
             self.cfvalues_cache[player].to_vec()
         };
