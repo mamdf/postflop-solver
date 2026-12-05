@@ -2112,3 +2112,186 @@ fn counterfactual_values_detail_refuses_the_other_player() {
     let game = solved_river_with_unchecked_aces();
     game.counterfactual_values_detail(1);
 }
+
+/// A solved turn game with `turn` dealt on Td9d6h (Qh: the c/s swap merges river cards).
+fn solved_turn_game(turn: &str) -> PostFlopGame {
+    let card_config = CardConfig {
+        range: [
+            "AA,KK,QQ,AK,AQ,T9s".parse().unwrap(),
+            "JJ,TT,99,AJ,KQ,87s".parse().unwrap(),
+        ],
+        flop: flop_from_str("Td9d6h").unwrap(),
+        turn: card_from_str(turn).unwrap(),
+        ..Default::default()
+    };
+    let tree_config = TreeConfig {
+        initial_state: BoardState::Turn,
+        starting_pot: 60,
+        effective_stack: 200,
+        turn_bet_sizes: [
+            ("50%", "").try_into().unwrap(),
+            ("50%", "").try_into().unwrap(),
+        ],
+        river_bet_sizes: [
+            ("50%", "").try_into().unwrap(),
+            ("50%", "").try_into().unwrap(),
+        ],
+        ..Default::default()
+    };
+    let action_tree = ActionTree::new(tree_config).unwrap();
+    let mut game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+    game.allocate_memory(false);
+    solve(&mut game, 300, 0.0, false);
+    game
+}
+
+/// `(history, player, strategy)` at every decision node; `root_street` stops at the first chance.
+fn decision_nodes(game: &PostFlopGame, root_street: bool) -> Vec<(Vec<usize>, usize, Vec<f32>)> {
+    fn walk(
+        cursor: NodeCursor<'_>,
+        root_street: bool,
+        seen: &mut Vec<(Vec<usize>, usize, Vec<f32>)>,
+    ) {
+        if cursor.is_terminal_node() || (root_street && cursor.is_chance_node()) {
+            return;
+        }
+        if !cursor.is_chance_node() {
+            seen.push((
+                cursor.history().to_vec(),
+                cursor.current_player(),
+                cursor.strategy(),
+            ));
+        }
+        for (i, action) in cursor.available_actions().iter().enumerate() {
+            let step = match action {
+                Action::Chance(card) => *card as usize,
+                _ => i,
+            };
+            walk(cursor.play(step), root_street, seen);
+        }
+    }
+    let mut seen = Vec::new();
+    walk(game.root_cursor(), root_street, &mut seen);
+    seen
+}
+
+/// Each hand pure on its first action of positive weight: in σ*'s support, without its mix.
+fn pure_in_support(strategy: &[f32], num_hands: usize) -> Vec<f32> {
+    let mut out = vec![0.0; strategy.len()];
+    for j in 0..num_hands {
+        let a = (0..strategy.len() / num_hands)
+            .find(|&a| strategy[a * num_hands + j] > 1e-3)
+            .unwrap();
+        out[a * num_hands + j] = 1.0;
+    }
+    out
+}
+
+/// Evaluation locks on a solved game: σ*'s own root-street rows leave the opponent's best response
+/// where it was, in-support pure rows raise it, clearing restores it bit for bit, and the value
+/// equals an unsolved twin's with the same strategy locked on every one of the seat's nodes.
+fn check_evaluation_locks(turn: &str) {
+    let mut game = solved_turn_game(turn);
+    let m0 = compute_mes_ev(&game);
+    let exploitability = compute_exploitability(&game);
+    let all = decision_nodes(&game, false);
+    for p in 0..2 {
+        let o = p ^ 1;
+        let n = game.num_private_hands(p);
+        let root: Vec<_> = decision_nodes(&game, true)
+            .into_iter()
+            .filter(|(_, player, _)| *player == p)
+            .collect();
+        assert!(!root.is_empty());
+
+        let own = root
+            .iter()
+            .map(|(h, _, s)| (h.clone(), s.clone()))
+            .collect();
+        game.set_evaluation_locks(own).unwrap();
+        let m1 = compute_mes_ev(&game);
+        game.clear_evaluation_locks();
+        assert!(
+            (m1[o] - m0[o]).abs() < 1e-4,
+            "σ*'s own rows: {m1:?} against {m0:?}"
+        );
+
+        let pure: Vec<_> = root
+            .iter()
+            .map(|(h, _, s)| (h.clone(), pure_in_support(s, n)))
+            .collect();
+        game.set_evaluation_locks(pure.clone()).unwrap();
+        assert_eq!(
+            game.set_evaluation_locks(pure.clone()),
+            Err("the game already holds locks".into())
+        );
+        let m1 = compute_mes_ev(&game);
+        game.clear_evaluation_locks();
+        let expl = m1[o] - m0[o];
+        assert!(
+            expl > 10.0 * exploitability,
+            "in-support pure rows: {expl} for ε {exploitability}"
+        );
+        assert_eq!(compute_mes_ev(&game), m0);
+
+        let mut twin = PostFlopGame::with_config(
+            game.card_config().clone(),
+            ActionTree::new(game.tree_config().clone()).unwrap(),
+        )
+        .unwrap();
+        twin.allocate_memory(false);
+        for (history, player, strategy) in &all {
+            if *player == p {
+                let row = pure
+                    .iter()
+                    .find(|(h, _)| h == history)
+                    .map_or(strategy, |(_, r)| r);
+                twin.lock_strategy_at(history, row.clone());
+            }
+        }
+        game.set_evaluation_locks(pure).unwrap();
+        let (ours, theirs) = (compute_mes_ev(&game)[o], compute_mes_ev(&twin)[o]);
+        game.clear_evaluation_locks();
+        assert!((ours - theirs).abs() < 1e-4, "twin {theirs} against {ours}");
+    }
+}
+
+#[test]
+fn evaluation_locks_price_root_street_rows() {
+    let game = solved_turn_game("Qc");
+    assert!(!game.merges_isomorphic_cards());
+    check_evaluation_locks("Qc");
+}
+
+#[test]
+fn evaluation_locks_price_root_street_rows_under_isomorphism() {
+    let mut game = solved_turn_game("Qh");
+    assert!(game.merges_isomorphic_cards());
+    check_evaluation_locks("Qh");
+
+    // AcKc and AsKs are exchanged by the c/s swap: different rows for them are refused.
+    let (history, player, strategy) = decision_nodes(&game, true).swap_remove(0);
+    let hand = |c1: &str, c2: &str| {
+        let (a, b) = (card_from_str(c1).unwrap(), card_from_str(c2).unwrap());
+        game.private_cards(player)
+            .iter()
+            .position(|&h| h == (a.min(b), a.max(b)))
+            .unwrap()
+    };
+    let (n, cc, ss) = (
+        game.num_private_hands(player),
+        hand("Ac", "Kc"),
+        hand("As", "Ks"),
+    );
+    let mut row = strategy;
+    for a in 0..row.len() / n {
+        row[a * n + cc] = (a == 0) as u8 as f32;
+        row[a * n + ss] = (a == 1) as u8 as f32;
+    }
+    let refused = game.set_evaluation_locks(vec![(history, row)]).unwrap_err();
+    assert!(refused.contains("suit isomorphism"), "{refused}");
+    assert_eq!(
+        compute_mes_ev(&game),
+        compute_mes_ev(&solved_turn_game("Qh"))
+    );
+}

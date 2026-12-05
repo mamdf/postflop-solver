@@ -1133,6 +1133,93 @@ impl PostFlopGame {
         self.locking_strategy.clear();
     }
 
+    /// Locks root-street decision nodes for evaluation, on a solved game too: each `(history,
+    /// strategy)` as [`lock_strategy_at`], so [`compute_mes_ev`] makes the other player best-respond
+    /// to the locked strategy (a hand without positive mass stays unlocked). Undo with
+    /// [`clear_evaluation_locks`].
+    ///
+    /// Refused, with nothing locked, unless every street is stored, the game holds no lock yet (a
+    /// locked solve keeps its own), each `history` reaches a decision node of the root street, and
+    /// each normalized strategy is invariant, within `1e-6`, under every suit swap by which the game
+    /// merges turn or river cards: a merged card's values reuse its representative's with the hands
+    /// swapped, which is right only for symmetric reach.
+    ///
+    /// [`lock_strategy_at`]: #method.lock_strategy_at
+    /// [`compute_mes_ev`]: crate::compute_mes_ev
+    /// [`clear_evaluation_locks`]: #method.clear_evaluation_locks
+    pub fn set_evaluation_locks(
+        &mut self,
+        locks: Vec<(Vec<usize>, Vec<f32>)>,
+    ) -> Result<(), String> {
+        if !self.has_full_storage() {
+            return Err("evaluation locks need every street stored".into());
+        }
+        if !self.locking_strategy.is_empty() {
+            return Err("the game already holds locks".into());
+        }
+        let mut checked = Vec::with_capacity(locks.len());
+        for (history, mut strategy) in locks {
+            let index = self
+                .decision_node_index(&history)
+                .ok_or_else(|| format!("history {history:?} reaches no decision node"))?;
+            let node = self.node_arena[index].lock();
+            if node.turn != self.card_config.turn || node.river != self.card_config.river {
+                return Err(format!("history {history:?} leaves the root street"));
+            }
+            if checked.iter().any(|&(i, _)| i == index) {
+                return Err(format!("history {history:?} is locked twice"));
+            }
+            let (player, num_actions) = (node.player(), node.num_actions());
+            let num_hands = self.num_private_hands(player);
+            if strategy.len() != num_actions * num_hands {
+                return Err(format!(
+                    "history {history:?}: {} values for {num_actions} actions x {num_hands} hands",
+                    strategy.len()
+                ));
+            }
+            normalize_locking(&mut strategy, num_actions, num_hands);
+            let swaps = self
+                .isomorphism_swap_turn
+                .iter()
+                .chain(self.isomorphism_swap_river.iter().flatten());
+            for &(i, j) in swaps.flat_map(|swap| &swap[player]) {
+                for a in 0..num_actions {
+                    let x = strategy[a * num_hands + i as usize];
+                    let y = strategy[a * num_hands + j as usize];
+                    if (x - y).abs() > 1e-6 {
+                        return Err(format!(
+                            "history {history:?}: hands {i} and {j} are merged by suit isomorphism \
+                             but their locks differ ({x} against {y} at action {a})"
+                        ));
+                    }
+                }
+            }
+            checked.push((index, strategy));
+        }
+        for (index, strategy) in checked {
+            self.node_arena[index].lock().is_locked = true;
+            self.locking_strategy.insert(index, strategy);
+        }
+        Ok(())
+    }
+
+    /// Removes every lock, on a solved game too: the undo of [`set_evaluation_locks`], which refuses
+    /// a game holding other locks.
+    ///
+    /// [`set_evaluation_locks`]: #method.set_evaluation_locks
+    pub fn clear_evaluation_locks(&mut self) {
+        for &index in self.locking_strategy.keys() {
+            self.node_arena[index].lock().is_locked = false;
+        }
+        self.locking_strategy.clear();
+    }
+
+    /// Whether the game merges any turn or river card into an isomorphic representative.
+    pub fn merges_isomorphic_cards(&self) -> bool {
+        !self.isomorphism_card_turn.is_empty()
+            || self.isomorphism_card_river.iter().any(|c| !c.is_empty())
+    }
+
     /// The arena index of the decision node reached by `history` from the root, walking the tree
     /// structure only (see [`lock_strategy_at`] for the chance-step rule).
     ///
