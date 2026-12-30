@@ -35,24 +35,11 @@ pub(super) fn programs(
     shared: &SharedLayout,
     place: impl Fn(&RiverStep) -> Place,
 ) -> Result<Vec<Program>, GpuError> {
-    let entries = |group: usize| -> usize {
-        let lines = &pass.programs[groups[group] as usize..groups[group + 1] as usize];
-        lines.iter().map(|line| line.entries()).sum()
-    };
-    let words = |from: usize, to: usize, ops: usize| -> usize {
-        let lines = (groups[to] - groups[from]) as usize;
-        // each part is aligned
-        let head = (to - from + 1 + first_child.len()).next_multiple_of(ALIGN);
-        head + (lines * words_of::<RiverLine>()).next_multiple_of(ALIGN)
-            + ops * words_of::<RiverOp>()
-    };
-
     let mut programs = Vec::new();
     let mut from = 0;
     while from + 1 < groups.len() {
-        let (mut to, mut ops) = (from, 0);
-        while to + 1 < groups.len() && words(from, to + 1, ops + entries(to)) <= CONSTANTS {
-            ops += entries(to);
+        let mut to = from;
+        while to + 1 < groups.len() && fits(pass, &groups[from..=to + 1]) {
             to += 1;
         }
         if to == from {
@@ -72,6 +59,20 @@ pub(super) fn programs(
         from = to;
     }
     Ok(programs)
+}
+
+/// If each group fits in the constant memory.
+pub(super) fn groups_fit(pass: &StreetPass, groups: &[u32]) -> bool {
+    groups.windows(2).all(|group| fits(pass, group))
+}
+
+/// If some groups fit together.
+fn fits(pass: &StreetPass, groups: &[u32]) -> bool {
+    let lines = &pass.programs[groups[0] as usize..groups[groups.len() - 1] as usize];
+    let entries: usize = lines.iter().map(|line| line.entries()).sum();
+    // The most that the groups, the turn boards and the alignment of each part take.
+    let head = groups.len() + 50 + 3 * ALIGN;
+    head + lines.len() * words_of::<RiverLine>() + entries * words_of::<RiverOp>() <= CONSTANTS
 }
 
 const ALIGN: usize = 16;

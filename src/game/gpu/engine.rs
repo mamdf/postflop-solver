@@ -3,7 +3,7 @@
 use super::abi::*;
 use super::device::*;
 use super::plan::*;
-use super::river::{programs, Place, Program};
+use super::river::{groups_fit, programs, Place, Program};
 use super::tables::StreetBoards;
 use super::*;
 use crate::interface::*;
@@ -119,7 +119,13 @@ impl Split {
         // The lines of a group share the tables of a board, and the cards of a part share the sum
         // of their values.
         let groups = (blocks as f64 * lines as f64 / cards as f64).sqrt() * 0.5;
-        let groups = pass.group_lines((groups.ceil() as usize).clamp(1, lines));
+        let mut wanted = (groups.ceil() as usize).clamp(1, lines);
+        let mut groups = pass.group_lines(wanted);
+        // The programs of a group must fit in a launch.
+        while wanted < lines && !groups_fit(pass, &groups) {
+            wanted += wanted.div_ceil(4);
+            groups = pass.group_lines(wanted.min(lines));
+        }
         let parts = blocks.div_ceil(groups.len() - 1).clamp(1, cards);
         Self { groups, parts }
     }

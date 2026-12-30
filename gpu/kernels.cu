@@ -361,19 +361,16 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
     with_actions(nd.na, [&](auto fixed) {
         constexpr u32 N = decltype(fixed)::value;
         const u32 na = N ? N : nd.na;
-        LV<Row<F32, N>> row;
         LV<float> part;
-        PAR(t) {
-            part[t] = 0.f;
-            if (t < n.so) {
-                row[t].load(AVG ? nd.strat : nd.regret, t, na);
-                if (ends) part[t] = sum4(reach(t));
-            }
+        if (ends) {
+            PAR(t) part[t] = t < n.so ? sum4(reach(t)) : 0.f;
+            block_sum(part, sum, reinterpret_cast<float*>(sh.tmp), threads);
         }
-        if (ends) block_sum(part, sum, reinterpret_cast<float*>(sh.tmp), threads);
         PAR(t) {
             fsum[t] = 0;
             if (t < n.so) {
+                Row<F32, N> row;
+                row.load(AVG ? nd.strat : nd.regret, t, na);
                 const float unit = ends ? fixed_scale(sum[t]) : 0.f;
                 const f4 r = reach(t);
                 f4 each;
@@ -382,14 +379,14 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
                     float den = 0.f;
                     UNROLL(N)
                     for (u32 a = 0; a < na; a++) {
-                        const Pair<F32> x = row[t].get(k / 2, a);
+                        const Pair<F32> x = row.get(k / 2, a);
                         den += weight(AVG ? x.sum(k % 2) : x.regret(k % 2));
                     }
                     each.v[k] = r.v[k] * (1.f / den);
                 }
                 UNROLL(N)
                 for (u32 a = 0; a < na; a++) {
-                    const Pair<F32> x[2] = {row[t].get(0, a), row[t].get(1, a)};
+                    const Pair<F32> x[2] = {row.get(0, a), row.get(1, a)};
                     f4 q;
                     UNROLL_ALL
                     for (int k = 0; k < 4; k++) {
@@ -806,6 +803,20 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
     }
 }
 
+// Asks for what a node stores.
+template <bool F32, int MODE>
+FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
+    const bool own = op.flags & NODE_OWN;
+    const u64 at = (u64)(board * op.step) * (F32 ? 4 : 2);
+    PAR(t) {
+        if (4 * t < (own ? p.sp : p.so)) {
+            const u64 row = at + t * op.na * (F32 ? 16 : 8);
+            if (MODE == M_SOLVE) touch(op.regret + row);
+            if (MODE != M_SOLVE || own) touch(op.strat + row);
+        }
+    }
+}
+
 template <bool F32, int MODE, bool GENERAL>
 FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
     const u32* const program = CONSTANTS(p);
@@ -860,10 +871,12 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
                 }
             }
             SYNC;
-            for (u32 i = 0; i < ln.nops; i++) {
+            for (u32 i = 0; i < ln.nops;) {
                 const RiverOp& op = ops[ln.op0 + i];
+                i += op.na > PFS_OP_ACTIONS ? 2 : 1;
+                const u32 next = i < ln.nops ? ln.op0 + i : l + 1 < l1 ? lines[l + 1].op0 : PFS_NONE;
+                if (next != PFS_NONE) touch_op<F32, MODE>(p, ops[next], board, threads);
                 river_op<F32, MODE, GENERAL>(p, op, board, bd.tab, n, sh, hands, threads);
-                if (op.na > PFS_OP_ACTIONS) i++;
             }
             PAR(t) {
                 if (t < n.sp) store_f4(xf + 4 * t, load_f4(sh.vector(ln.cfv, t)));
