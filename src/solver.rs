@@ -8,10 +8,10 @@ use std::mem::MaybeUninit;
 #[cfg(feature = "custom-alloc")]
 use crate::alloc::*;
 
-struct DiscountParams {
-    alpha_t: f32,
-    beta_t: f32,
-    gamma_t: f32,
+pub(crate) struct DiscountParams {
+    pub(crate) alpha_t: f32,
+    pub(crate) beta_t: f32,
+    pub(crate) gamma_t: f32,
 }
 
 /// Result of a [`solve_with_result`] call.
@@ -154,21 +154,23 @@ pub fn solve_step<T: Game>(game: &T, current_iteration: u32) {
         panic!("Game is not ready");
     }
 
-    let mut root = game.root();
-    let params = DiscountParams::new(current_iteration);
-
     // alternating updates
     for player in 0..2 {
-        let mut result = Vec::with_capacity(game.num_private_hands(player));
-        solve_recursive(
-            result.spare_capacity_mut(),
-            game,
-            &mut root,
-            player,
-            game.initial_weights(player ^ 1),
-            &params,
-        );
+        solve_player(game, player, current_iteration);
     }
+}
+
+/// The half of an iteration that updates `player`.
+pub(crate) fn solve_player<T: Game>(game: &T, player: usize, current_iteration: u32) {
+    let mut result = Vec::with_capacity(game.num_private_hands(player));
+    solve_recursive(
+        result.spare_capacity_mut(),
+        game,
+        &mut game.root(),
+        player,
+        game.initial_weights(player ^ 1),
+        &DiscountParams::new(current_iteration),
+    );
 }
 
 /// Recursively solves the counterfactual values.

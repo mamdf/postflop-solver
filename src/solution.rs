@@ -124,7 +124,7 @@ impl Default for SaveOptions {
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
     /// Optional cap (in bytes) on the estimated memory usage of the loaded game.
-    /// Loading fails if the estimate exceeds this value. `None` means no limit.
+    /// Loading fails if the estimate exceeds this value or [`memory_limit`](crate::memory_limit).
     pub max_memory_usage: Option<u64>,
 }
 

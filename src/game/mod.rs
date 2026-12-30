@@ -1,6 +1,8 @@
 mod base;
 mod cursor;
 mod evaluation;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod interpreter;
 mod node;
 
@@ -14,6 +16,7 @@ pub use cursor::NodeCursor;
 
 use crate::action_tree::*;
 use crate::card::*;
+use crate::memory::Held;
 use crate::mutex_like::*;
 use std::collections::BTreeMap;
 
@@ -129,6 +132,9 @@ pub struct PostFlopGame {
     // (`tournament_icm_fold_equivalent_delta`) reads this so its baseline/fold stacks stay
     // consistent with the offset baked into `terminal_icm_utilities`.
     base_contribution: [i32; 2],
+
+    // what counts for `memory_limit`
+    held_memory: Held,
 }
 
 /// Public unit used by additive EV reporting APIs.

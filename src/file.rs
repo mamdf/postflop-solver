@@ -12,7 +12,7 @@
 use crate::bunching::*;
 use crate::game::*;
 use crate::interface::*;
-use bincode::{Decode, Encode};
+use bincode::{error::DecodeError, Decode, Encode};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -100,9 +100,15 @@ pub fn save_data_into_std_write<T: FileData, W: Write>(
         let mut zstd_encoder = zstd::stream::Encoder::new(writer, compression_level)
             .map_err(|e| format!("Failed to create zstd encoder: {}", e))?;
 
+        // From this level on, each thread takes up to 1.2 GiB.
+        #[cfg(feature = "rayon")]
+        let max_threads = match compression_level {
+            20.. => crate::memory_limit() / (1200 << 20),
+            _ => u64::MAX,
+        };
         #[cfg(feature = "rayon")]
         zstd_encoder
-            .multithread(rayon::current_num_threads() as u32)
+            .multithread(max_threads.min(rayon::current_num_threads() as u64) as u32)
             .map_err(|e| format!("Failed to enable multithreaded zstd encoder: {}", e))?;
 
         encode_into_std_write(data, &mut zstd_encoder, "Failed to write data")?;
@@ -143,8 +149,11 @@ fn decode_from_std_read<D: Decode<()>, R: Read>(
     reader: &mut R,
     err_msg: &str,
 ) -> Result<D, String> {
-    bincode::decode_from_std_read(reader, bincode::config::standard())
-        .map_err(|e| format!("{}: {}", err_msg, e))
+    bincode::decode_from_std_read(reader, bincode::config::standard()).map_err(|e| match e {
+        // As it is, so that every load that does not fit gives the same kind of error.
+        DecodeError::OtherString(e) if e.starts_with(crate::memory::NOT_ENOUGH) => e,
+        e => format!("{}: {}", err_msg, e),
+    })
 }
 
 /// Loads data from a standard reader.
@@ -156,8 +165,8 @@ fn decode_from_std_read<D: Decode<()>, R: Read>(
 /// # Arguments
 ///
 /// - `reader`: The reader to read the data from.
-/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, no
-///   limit is set. If the estimated memory usage exceeds this value, `Err` is returned.
+/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If the estimated
+///   memory usage exceeds this value or [`memory_limit`](crate::memory_limit), `Err` is returned.
 ///
 /// # Returns
 ///
@@ -193,26 +202,22 @@ pub fn load_data_from_std_read<T: FileData, R: Read>(
     }
 
     let estimated_memory_usage: u64 = decode_from_std_read(reader, "Failed to read memory usage")?;
-    if let Some(max_memory_usage) = max_memory_usage {
-        if estimated_memory_usage > max_memory_usage {
-            return Err("Estimated memory usage is too large".to_string());
-        }
-    }
+    crate::memory::loading(estimated_memory_usage, max_memory_usage, || {
+        let memo: String = decode_from_std_read(reader, "Failed to read memo")?;
 
-    let memo: String = decode_from_std_read(reader, "Failed to read memo")?;
+        #[cfg(not(feature = "zstd"))]
+        let data: T = decode_from_std_read(reader, "Failed to read data")?;
+        #[cfg(feature = "zstd")]
+        let data: T = if compression_type == 0 {
+            decode_from_std_read(reader, "Failed to read data")?
+        } else {
+            let mut zstd_decoder = zstd::stream::Decoder::new(reader)
+                .map_err(|e| format!("Failed to create zstd decoder: {}", e))?;
+            decode_from_std_read(&mut zstd_decoder, "Failed to read data")?
+        };
 
-    #[cfg(not(feature = "zstd"))]
-    let data: T = decode_from_std_read(reader, "Failed to read data")?;
-    #[cfg(feature = "zstd")]
-    let data: T = if compression_type == 0 {
-        decode_from_std_read(reader, "Failed to read data")?
-    } else {
-        let mut zstd_decoder = zstd::stream::Decoder::new(reader)
-            .map_err(|e| format!("Failed to create zstd decoder: {}", e))?;
-        decode_from_std_read(&mut zstd_decoder, "Failed to read data")?
-    };
-
-    Ok((data, memo))
+        Ok((data, memo))
+    })
 }
 
 /// Loads data from a file.
@@ -222,8 +227,8 @@ pub fn load_data_from_std_read<T: FileData, R: Read>(
 /// # Arguments
 ///
 /// - `path`: The path to the file to load.
-/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, no
-///   limit is set. If the estimated memory usage exceeds this value, `Err` is returned.
+/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If the estimated
+///   memory usage exceeds this value or [`memory_limit`](crate::memory_limit), `Err` is returned.
 ///
 /// # Returns
 ///

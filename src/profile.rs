@@ -12,6 +12,7 @@ use crate::action_tree::*;
 use crate::card::*;
 use crate::game::*;
 use crate::interface::*;
+use crate::memory::{Room, NOT_ENOUGH};
 use crate::range::*;
 use crate::solver::*;
 use crate::utility::*;
@@ -566,6 +567,8 @@ struct LockCtx<'a> {
     report: LockReport,
     /// Our own line to the current node, for issues.
     our_line: Vec<LineStep>,
+    /// Memory left for the locks, if they are limited.
+    room: Option<Room>,
 }
 
 fn check_lockable(game: &PostFlopGame) -> Result<(), String> {
@@ -586,6 +589,16 @@ pub fn lock_source(
     source: &dyn StrategySource,
     opts: LockOptions,
 ) -> Result<LockReport, String> {
+    lock_source_in(game, source, opts, None)
+}
+
+/// [`lock_source`], with no lock left if they do not fit in `room`.
+fn lock_source_in(
+    game: &mut PostFlopGame,
+    source: &dyn StrategySource,
+    opts: LockOptions,
+    room: Option<Room>,
+) -> Result<LockReport, String> {
     check_lockable(game)?;
     let our_pot = game.tree_config().starting_pot as f64;
     let scale = opts
@@ -602,8 +615,9 @@ pub fn lock_source(
         scale,
         report: LockReport::default(),
         our_line: Vec::new(),
+        room,
     };
-    lock_walk(
+    let walked = lock_walk(
         game,
         &mut Vec::new(),
         &mut Vec::new(),
@@ -611,6 +625,10 @@ pub fn lock_source(
         &mut ctx,
     );
     game.back_to_root();
+    if let Err(error) = walked {
+        game.unlock_all_strategies();
+        return Err(error);
+    }
     Ok(ctx.report)
 }
 
@@ -621,10 +639,10 @@ fn lock_walk(
     line: &mut Vec<LineStep>,
     cover: Cover,
     ctx: &mut LockCtx,
-) {
+) -> Result<(), String> {
     game.apply_history(history);
     if game.is_terminal_node() {
-        return;
+        return Ok(());
     }
 
     if game.is_chance_node() {
@@ -633,13 +651,13 @@ fn lock_walk(
                 history.push(card as usize);
                 line.push(LineStep::Card(card));
                 ctx.our_line.push(LineStep::Card(card));
-                lock_walk(game, history, line, cover, ctx);
+                lock_walk(game, history, line, cover, ctx)?;
                 ctx.our_line.pop();
                 line.pop();
                 history.pop();
             }
         }
-        return;
+        return Ok(());
     }
 
     let player = game.current_player();
@@ -750,7 +768,13 @@ fn lock_walk(
     };
 
     match lock {
-        Some(strategy) => game.lock_current_strategy(&strategy),
+        Some(strategy) => {
+            let bytes = std::mem::size_of_val(&strategy[..]) as u64;
+            if ctx.room.as_mut().is_some_and(|room| !room.take(bytes)) {
+                return Err(format!("{NOT_ENOUGH}: the locks do not fit in the limit"));
+            }
+            game.lock_current_strategy(&strategy);
+        }
         None => game.unlock_current_strategy(),
     }
 
@@ -761,14 +785,15 @@ fn lock_walk(
         match step {
             Some(step) => {
                 line.push(step);
-                lock_walk(game, history, line, child_cover, ctx);
+                lock_walk(game, history, line, child_cover, ctx)?;
                 line.pop();
             }
-            None => lock_walk(game, history, line, Cover::Lost, ctx),
+            None => lock_walk(game, history, line, Cover::Lost, ctx)?,
         }
         ctx.our_line.pop();
         history.pop();
     }
+    Ok(())
 }
 
 /// Options of [`evaluate_source`].
@@ -813,7 +838,8 @@ pub fn evaluate_source(
         matching: opts.matching,
     };
     if opts.fill_iterations > 0 {
-        lock_source(game, source, lock([true, true]))?;
+        // The locks have to fit besides the storage that the iterations fill.
+        lock_source_in(game, source, lock([true, true]), Some(Room::default()))?;
         for i in 0..opts.fill_iterations {
             solve_step(game, i);
         }

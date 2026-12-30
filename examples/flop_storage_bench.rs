@@ -666,7 +666,9 @@ fn run_spot(cfg: &SpotConfig, any_failed: &mut bool) {
     );
     println!(
         "  seam: pot={}  stack={}  SPR={:.2}  (rayon_threads={})",
-        parent_pot, parent_stack, seam_spr,
+        parent_pot,
+        parent_stack,
+        seam_spr,
         rayon::current_num_threads()
     );
 

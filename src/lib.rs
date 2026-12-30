@@ -23,6 +23,10 @@
 //!   When calculating summations, temporary values use 64-bit floating-point numbers.
 //!   There is also a compression option where each game node stores the values
 //!   by 16-bit integers with a single 32-bit floating-point scaling factor.
+//! - **Memory limit**: A game that needs more memory than the system has available is refused instead
+//!   of leaving the machine without memory. See [`memory_limit`].
+//! - **GPU**: With the `gpu` feature, [`gpu::solve_with_result_gpu`] solves on an NVIDIA GPU.
+//!   It does the same updates in the same order, so it reaches the same strategy up to rounding.
 //! - **Bunching effect**: At the time of writing, this is the only implementation that can handle the bunching effect.
 //!   It supports up to four folded players (6-max game).
 //!   The implementation correctly counts the number of card combinations and does not rely on heuristics
@@ -44,6 +48,9 @@
 //!   so it is recommended to use this feature when the default allocator is not so efficient.
 //!   Note that this feature assumes that, at most, only one instance of `PostFlopGame` is available
 //!   when solving in a program.
+//!   Disabled by default.
+//! - `gpu`: Solves on an NVIDIA GPU (RTX 30 or newer, driver 575 or newer).
+//!   The driver is opened at run time, so the program also runs without it. See [`gpu`].
 //!   Disabled by default.
 //! - `rayon`: Uses [rayon] crate for parallelization.
 //!   Enabled by default.
@@ -77,6 +84,7 @@ mod hand;
 mod hand_table;
 mod icm;
 mod interface;
+mod memory;
 mod mutex_like;
 pub mod profile;
 mod range;
@@ -96,6 +104,7 @@ pub use bunching::*;
 pub use card::*;
 pub use game::*;
 pub use interface::*;
+pub use memory::{available_memory, memory_limit, set_memory_limit};
 pub use mutex_like::*;
 pub use range::*;
 pub use solver::*;

@@ -236,9 +236,12 @@ impl PostFlopGame {
         }
 
         self.reset_bunching_effect();
-        self.set_bunching_effect_internal(bunching_data)?;
-
-        Ok(())
+        // The tables of a player are built apart, with some overhead, before they join the rest.
+        let bytes = self.memory_usage_bunching() / 5 * 8;
+        self.held_memory.grow("the bunching effect", bytes)?;
+        let result = self.set_bunching_effect_internal(bunching_data);
+        self.count_memory();
+        result
     }
 
     /// Resets the bunching effect configuration. The current node will also be reset to the root.
@@ -253,6 +256,7 @@ impl PostFlopGame {
         self.bunching_num_river = Default::default();
         self.bunching_coef_flop = Default::default();
         self.bunching_coef_turn = Default::default();
+        self.count_memory();
         self.back_to_root();
     }
 
@@ -645,7 +649,18 @@ impl PostFlopGame {
     }
 
     /// Allocates the memory.
+    ///
+    /// # Panics
+    /// If it does not fit in [`memory_limit`](crate::memory_limit). See
+    /// [`try_allocate_memory`](Self::try_allocate_memory).
     pub fn allocate_memory(&mut self, enable_compression: bool) {
+        self.try_allocate_memory(enable_compression)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Allocates the memory, or returns an error and leaves the game as it was when it does not fit
+    /// in [`memory_limit`](crate::memory_limit).
+    pub fn try_allocate_memory(&mut self, enable_compression: bool) -> Result<(), String> {
         if self.state <= State::Uninitialized {
             panic!("Game is not successfully initialized");
         }
@@ -654,7 +669,7 @@ impl PostFlopGame {
             && self.storage_mode == BoardState::River
             && self.is_compression_enabled == enable_compression
         {
-            return;
+            return Ok(());
         }
 
         let num_bytes = if enable_compression { 2 } else { 4 };
@@ -663,6 +678,12 @@ impl PostFlopGame {
         {
             panic!("Memory usage exceeds maximum size");
         }
+
+        let bytes =
+            num_bytes * (2 * self.num_storage + self.num_storage_ip + self.num_storage_chance);
+        // The storage that it already has goes away first.
+        let more = bytes.saturating_sub(self.storage_bytes());
+        self.held_memory.grow("the game", more)?;
 
         self.state = State::MemoryAllocated;
         self.is_compression_enabled = enable_compression;
@@ -677,11 +698,79 @@ impl PostFlopGame {
         self.storage2 = vec![0; storage_bytes];
         self.storage_ip = vec![0; storage_ip_bytes];
         self.storage_chance = vec![0; storage_chance_bytes];
+        self.count_memory();
 
         self.allocate_memory_nodes();
 
         self.storage_mode = BoardState::River;
         self.target_storage_mode = BoardState::River;
+        Ok(())
+    }
+
+    /// Makes the system give the memory of the storage now. A solve on the GPU fills it only at the
+    /// end, and until then other processes would count it as free.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn touch_storage(&self) {
+        const PAGE: usize = 4096;
+        for storage in self.storage() {
+            // As an address, because threads do not share pointers.
+            let start = storage.as_ptr() as usize;
+            into_par_iter(0..storage.len().div_ceil(PAGE)).for_each(|page| {
+                let at = (start + page * PAGE) as *mut u8;
+                unsafe { at.write_volatile(at.read_volatile()) };
+            });
+        }
+    }
+
+    fn storage_bytes(&self) -> u64 {
+        let storage = self.storage();
+        storage.iter().map(|x| x.len() as u64).sum()
+    }
+
+    fn storage(&self) -> [&Vec<u8>; 4] {
+        [
+            &self.storage1,
+            &self.storage2,
+            &self.storage_ip,
+            &self.storage_chance,
+        ]
+    }
+
+    /// Counts the memory of the game for the limit of the process.
+    pub(super) fn count_memory(&mut self) {
+        let locks = self.locking_strategy.values().map(vec_memory_usage);
+        let bytes = self.storage_bytes()
+            + vec_memory_usage(&self.node_arena)
+            + vec_memory_usage(&self.bunching_arena)
+            + locks.sum::<u64>();
+        self.held_memory.set(bytes);
+    }
+
+    /// Stores the lock of a node, and counts its memory.
+    pub(super) fn keep_lock(&mut self, index: usize, strategy: Vec<f32>) {
+        self.drop_lock(index);
+        let bytes = self.held_memory.bytes() + vec_memory_usage(&strategy);
+        self.held_memory.set(bytes);
+        self.locking_strategy.insert(index, strategy);
+    }
+
+    pub(super) fn drop_lock(&mut self, index: usize) {
+        if let Some(strategy) = self.locking_strategy.remove(&index) {
+            let bytes = self.held_memory.bytes() - vec_memory_usage(&strategy);
+            self.held_memory.set(bytes);
+        }
+    }
+
+    /// Leaves the strategies and the regrets as they are before the first iteration.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn forget_iterations(&mut self) {
+        self.storage1.fill(0);
+        self.storage2.fill(0);
+        for node in &self.node_arena {
+            let mut node = node.lock();
+            node.set_strategy_scale(0.0);
+            node.set_regret_scale(0.0);
+        }
     }
 
     /// Checks the card configuration.
@@ -863,11 +952,20 @@ impl PostFlopGame {
             return Err("Too many nodes".to_string());
         }
 
+        self.node_arena = Vec::new();
+        self.locking_strategy = Default::default();
+        self.clear_storage();
+        self.count_memory();
+        self.held_memory.grow(
+            "the game tree",
+            mem::size_of::<PostFlopNode>() as u64 * total_num_nodes,
+        )?;
+
         self.num_nodes = num_nodes;
         self.node_arena = (0..total_num_nodes)
             .map(|_| MutexLike::new(PostFlopNode::default()))
             .collect::<Vec<_>>();
-        self.clear_storage();
+        self.count_memory();
 
         let mut info = BuildTreeInfo {
             turn_index: num_nodes[0] as usize,
@@ -931,6 +1029,10 @@ impl PostFlopGame {
         baseline_oop: f64,
         baseline_ip: f64,
     ) -> Result<Vec<Option<TerminalIcmUtility>>, String> {
+        crate::memory::check(
+            "the ICM utility of each node",
+            (self.node_arena.len() * mem::size_of::<Option<TerminalIcmUtility>>()) as u64,
+        )?;
         let mut utilities = vec![None; self.node_arena.len()];
         let mut utility_cache = BTreeMap::<[i32; 2], TerminalIcmUtility>::new();
         let effective_stack = self.tree_config.effective_stack;
@@ -1332,7 +1434,9 @@ impl PostFlopGame {
     /// Sets the bunching effect.
     fn set_bunching_effect_internal(&mut self, bunching_data: &BunchingData) -> Result<(), String> {
         self.bunching_num_dead_cards = bunching_data.fold_ranges().len() * 2;
-        let mut arena = vec![0.0]; // store dummy element
+        // With its final size: it would take up to twice as much if it grew.
+        let mut arena = Vec::with_capacity(self.memory_usage_bunching() as usize / 4);
+        arena.push(0.0); // store dummy element
 
         // hand strength
         self.bunching_strength = self

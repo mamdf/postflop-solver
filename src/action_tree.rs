@@ -1,5 +1,6 @@
 use crate::bet_size::*;
 use crate::card::*;
+use crate::memory::{mib, Held, Room, NOT_ENOUGH};
 use crate::mutex_like::*;
 
 #[cfg(feature = "bincode")]
@@ -174,6 +175,7 @@ pub struct ActionTree {
     removed_lines: Vec<Vec<Action>>,
     root: Box<MutexLike<ActionTreeNode>>,
     history: Vec<Action>,
+    held_memory: Held,
 }
 
 #[derive(Default)]
@@ -195,6 +197,33 @@ struct BuildTreeInfo {
     prev_amount: i32,
 }
 
+/// Bytes that a node takes with its lists.
+const NODE_BYTES: u64 = 96;
+
+/// Counts the nodes of a tree while it is built, to stop before it takes the memory of the machine.
+struct NodeCount<'a> {
+    held: &'a mut Held,
+    room: Room,
+}
+
+impl<'a> NodeCount<'a> {
+    fn new(held: &'a mut Held) -> Self {
+        let room = Room::default();
+        Self { held, room }
+    }
+
+    fn add(&mut self) -> Result<(), String> {
+        if !self.room.take(NODE_BYTES) {
+            return Err(format!(
+                "{NOT_ENOUGH}: the action tree needs more than {:.1} MiB",
+                mib(self.held.bytes())
+            ));
+        }
+        self.held.set(self.held.bytes() + NODE_BYTES);
+        Ok(())
+    }
+}
+
 type EjectedActionTree = (
     TreeConfig,
     Vec<Vec<Action>>,
@@ -203,7 +232,8 @@ type EjectedActionTree = (
 );
 
 impl ActionTree {
-    /// Creates a new [`ActionTree`] with the specified configuration.
+    /// Creates a new [`ActionTree`] with the specified configuration, or fails when it does not fit in
+    /// [`memory_limit`](crate::memory_limit).
     #[inline]
     pub fn new(config: TreeConfig) -> Result<Self, String> {
         Self::check_config(&config)?;
@@ -211,7 +241,7 @@ impl ActionTree {
             config,
             ..Default::default()
         };
-        ret.build_tree();
+        ret.build_tree()?;
         Ok(ret)
     }
 
@@ -252,12 +282,20 @@ impl ActionTree {
     #[inline]
     pub fn add_line(&mut self, line: &[Action]) -> Result<(), String> {
         let removed_index = self.removed_lines.iter().position(|x| x == line);
-        let is_replaced = self.add_line_recursive(
+        let mut held = std::mem::take(&mut self.held_memory);
+        let before = held.bytes();
+        let result = self.add_line_recursive(
             &mut self.root.lock(),
             line,
             removed_index.is_some(),
             BuildTreeInfo::new(self.config.effective_stack),
-        )?;
+            &mut NodeCount::new(&mut held),
+        );
+        if result.is_err() {
+            held.set(before);
+        }
+        self.held_memory = held;
+        let is_replaced = result?;
         if let Some(index) = removed_index {
             self.removed_lines.remove(index);
         } else {
@@ -280,7 +318,9 @@ impl ActionTree {
     ///   ancestor node that is not removed.
     #[inline]
     pub fn remove_line(&mut self, line: &[Action]) -> Result<(), String> {
-        Self::remove_line_recursive(&mut self.root.lock(), line)?;
+        let num_nodes = Self::remove_line_recursive(&mut self.root.lock(), line)?;
+        let bytes = self.held_memory.bytes() - num_nodes * NODE_BYTES;
+        self.held_memory.set(bytes);
         let was_added = self.added_lines.iter().any(|l| l == line);
         self.added_lines.retain(|l| !l.starts_with(line));
         self.removed_lines.retain(|l| !l.starts_with(line));
@@ -514,15 +554,27 @@ impl ActionTree {
 
     /// Builds the action tree.
     #[inline]
-    fn build_tree(&mut self) {
-        let mut root = self.root.lock();
-        *root = ActionTreeNode::default();
-        root.board_state = self.config.initial_state;
-        self.build_tree_recursive(&mut root, BuildTreeInfo::new(self.config.effective_stack));
+    fn build_tree(&mut self) -> Result<(), String> {
+        let mut held = Held::default();
+        {
+            let mut root = self.root.lock();
+            *root = ActionTreeNode::default();
+            root.board_state = self.config.initial_state;
+            let info = BuildTreeInfo::new(self.config.effective_stack);
+            self.build_tree_recursive(&mut root, info, &mut NodeCount::new(&mut held))?;
+        }
+        self.held_memory = held;
+        Ok(())
     }
 
     /// Recursively builds the action tree.
-    fn build_tree_recursive(&self, node: &mut ActionTreeNode, info: BuildTreeInfo) {
+    fn build_tree_recursive(
+        &self,
+        node: &mut ActionTreeNode,
+        info: BuildTreeInfo,
+        count: &mut NodeCount,
+    ) -> Result<(), String> {
+        count.add()?;
         if node.is_terminal() {
             // do nothing
         } else if node.is_chance() {
@@ -549,16 +601,19 @@ impl ActionTree {
             self.build_tree_recursive(
                 &mut node.children[0].lock(),
                 info.create_next(0, Action::Chance(0)),
-            );
+                count,
+            )?;
         } else {
             self.push_actions(node, &info);
             for (action, child) in node.actions.iter().zip(node.children.iter()) {
                 self.build_tree_recursive(
                     &mut child.lock(),
                     info.create_next(node.player, *action),
-                );
+                    count,
+                )?;
             }
         }
+        Ok(())
     }
 
     /// Pushes all possible actions to the given node.
@@ -806,6 +861,7 @@ impl ActionTree {
         line: &[Action],
         was_removed: bool,
         info: BuildTreeInfo,
+        count: &mut NodeCount,
     ) -> Result<bool, String> {
         if line.is_empty() {
             return Err("Empty line".to_string());
@@ -821,6 +877,7 @@ impl ActionTree {
                 line,
                 was_removed,
                 info.create_next(0, Action::Chance(0)),
+                count,
             );
         }
 
@@ -840,6 +897,7 @@ impl ActionTree {
                 &line[1..],
                 was_removed,
                 info.create_next(player, action),
+                count,
             );
         }
 
@@ -941,16 +999,22 @@ impl ActionTree {
         node.actions.shrink_to_fit();
         node.children.shrink_to_fit();
 
-        self.build_tree_recursive(
+        let built = self.build_tree_recursive(
             &mut node.children[index].lock(),
             info.create_next(player, action),
+            count,
         );
+        if let Err(error) = built {
+            node.actions.remove(index);
+            node.children.remove(index);
+            return Err(error);
+        }
 
         Ok(is_replaced)
     }
 
-    /// Recursive function to remove a given line from the tree.
-    fn remove_line_recursive(node: &mut ActionTreeNode, line: &[Action]) -> Result<(), String> {
+    /// Recursive function to remove a given line from the tree. Returns how many nodes it had.
+    fn remove_line_recursive(node: &mut ActionTreeNode, line: &[Action]) -> Result<u64, String> {
         if line.is_empty() {
             return Err("Empty line".to_string());
         }
@@ -978,12 +1042,13 @@ impl ActionTree {
 
         let index = search_result.unwrap();
         node.actions.remove(index);
-        node.children.remove(index);
+        let removed = node.children.remove(index);
 
         node.actions.shrink_to_fit();
         node.children.shrink_to_fit();
 
-        Ok(())
+        let num_nodes = removed.lock().count();
+        Ok(num_nodes)
     }
 
     /// Recursive function to compute total bet amount for each player.
@@ -1015,6 +1080,12 @@ impl ActionTree {
 }
 
 impl ActionTreeNode {
+    /// Number of nodes from this one down.
+    fn count(&self) -> u64 {
+        let children = self.children.iter().map(|child| child.lock().count());
+        1 + children.sum::<u64>()
+    }
+
     #[inline]
     fn is_terminal(&self) -> bool {
         self.player & PLAYER_TERMINAL_FLAG != 0
