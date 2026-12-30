@@ -63,8 +63,9 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
 ## Implementation details
 
 - **Algorithm**: The solver uses the state-of-the-art [Discounted CFR] algorithm.
-  Currently, the value of γ is set to 3.0 instead of the 2.0 recommended in the original paper.
-  Also, the solver resets the cumulative strategy when the number of iterations is a power of 4.
+  Its α and β change with the iterations, γ is 4.0 instead of the 2.0 recommended in the original paper,
+  and the cumulative strategy takes every other iteration and starts again at iteration 16.
+  [Why](docs/discount-schedule.md).
 - **Performance**: The solver engine is highly optimized for performance with maintainable code.
   The engine supports multithreading by default, and it takes full advantage of unsafe Rust in hot spots.
   The developer reviews the assembly output from the compiler and ensures that SIMD instructions are used as much as possible.

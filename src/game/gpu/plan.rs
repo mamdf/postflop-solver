@@ -269,10 +269,10 @@ pub(super) struct StreetPass {
     pub forward: Vec<Level>,
     /// Traverser levels from the leaves up. Empty on the river.
     pub backward: Vec<Level>,
-    /// River only: the programs of the lines, instead of `nodes` and `acts`, and the vectors that
-    /// they need at once.
+    /// River only: the programs of the lines, instead of `nodes` and `acts`, and the reaches and
+    /// values that they need at once.
     pub programs: Vec<LineProgram>,
-    pub river_slots: usize,
+    pub river_slots: [usize; 2],
     /// River only: the lines without decisions, in groups of `RUN_LINES`.
     pub runs: Vec<RunDesc>,
     /// Vectors per board in the reach and value buffers of the street.
@@ -552,7 +552,7 @@ impl StreetPass {
             own,
             pass: StreetPass::default(),
             steps: Vec::new(),
-            used: Vec::new(),
+            used: Default::default(),
         };
         for line in &street.lines {
             let (up_reach, up_cfv) = line.up(up);
@@ -568,9 +568,9 @@ impl StreetPass {
                 });
                 continue;
             }
-            let reach = b.take();
+            let reach = b.take(REACH);
             let out = b.emit(line.root, reach, true, None);
-            b.free(out);
+            b.free(VALUES, out);
             b.pass.programs.push(LineProgram {
                 root: line.root,
                 up_reach,
@@ -580,7 +580,7 @@ impl StreetPass {
                 steps: std::mem::take(&mut b.steps),
             });
         }
-        b.pass.river_slots = b.used.len();
+        b.pass.river_slots = [b.used[REACH].len(), b.used[VALUES].len()];
         let runs = b.pass.runs.len().next_multiple_of(RUN_LINES);
         b.pass.runs.resize(runs, RunDesc::NONE);
         b.pass
@@ -635,23 +635,28 @@ struct RiverBuilder<'a> {
     pass: StreetPass,
     /// Program of the current line.
     steps: Vec<RiverStep>,
-    /// Slots of the block that are taken at this point of the program.
-    used: Vec<bool>,
+    /// Slots of the block that are taken at this point of the program. Those of the reaches are
+    /// apart from those of the values because the players have a different number of hands.
+    used: [Vec<bool>; 2],
 }
 
+const REACH: usize = 0;
+const VALUES: usize = 1;
+
 impl RiverBuilder<'_> {
-    fn take(&mut self) -> u32 {
-        let free = self.used.iter().position(|used| !used);
+    fn take(&mut self, pool: usize) -> u32 {
+        let pool = &mut self.used[pool];
+        let free = pool.iter().position(|used| !used);
         let slot = free.unwrap_or_else(|| {
-            self.used.push(false);
-            self.used.len() - 1
+            pool.push(false);
+            pool.len() - 1
         });
-        self.used[slot] = true;
+        pool[slot] = true;
         slot as u32
     }
 
-    fn free(&mut self, slot: u32) {
-        self.used[slot as usize] = false;
+    fn free(&mut self, pool: usize, slot: u32) {
+        self.used[pool][slot as usize] = false;
     }
 
     /// About how many slots the subtree takes besides its reach and its result.
@@ -729,13 +734,13 @@ impl RiverBuilder<'_> {
                     slots.push((c, self.emit(c, reach, last, None)));
                 }
                 let mut op = self.op(id, children, &slots);
-                slots.iter().for_each(|x| self.free(x.1));
+                slots.iter().for_each(|x| self.free(VALUES, x.1));
                 // The values are written after everything is read. The last child freed the reach
                 // if this node does not read it.
                 if last && ends(&op) {
-                    self.free(reach);
+                    self.free(REACH, reach);
                 }
-                let to = out.unwrap_or_else(|| self.take());
+                let to = out.unwrap_or_else(|| self.take(VALUES));
                 op.reach = if ends(&op) { reach } else { 0 };
                 op.cfv = Some(to);
                 op.flags |= NODE_OWN | if out.is_some() { NODE_ADD } else { 0 };
@@ -745,16 +750,16 @@ impl RiverBuilder<'_> {
             Kind::Action { children, .. } => {
                 // Its reach is read before that of its children is written.
                 if last {
-                    self.free(reach);
+                    self.free(REACH, reach);
                 }
                 let mut order: Vec<usize> = self.going_on(children).collect();
                 order.sort_by_key(|&c| std::cmp::Reverse(self.need(c)));
-                let slots: Vec<_> = order.into_iter().map(|c| (c, self.take())).collect();
+                let slots: Vec<_> = order.into_iter().map(|c| (c, self.take(REACH))).collect();
                 let mut op = self.op(id, children, &slots);
                 op.reach = reach;
                 let mut to = out;
                 if ends(&op) {
-                    let slot = out.unwrap_or_else(|| self.take());
+                    let slot = out.unwrap_or_else(|| self.take(VALUES));
                     op.cfv = Some(slot);
                     if out.is_some() {
                         op.flags |= NODE_ADD;

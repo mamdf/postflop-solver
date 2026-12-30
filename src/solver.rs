@@ -8,10 +8,15 @@ use std::mem::MaybeUninit;
 #[cfg(feature = "custom-alloc")]
 use crate::alloc::*;
 
+/// What an iteration does with the sums of the previous ones.
 pub(crate) struct DiscountParams {
+    /// Factor of the positive cumulative regrets.
     pub(crate) alpha_t: f32,
+    /// Factor of the negative cumulative regrets.
     pub(crate) beta_t: f32,
-    pub(crate) gamma_t: f32,
+    /// Factor of the cumulative strategy before it takes the strategy of this iteration. `None`:
+    /// the iteration leaves the cumulative strategy as it is.
+    pub(crate) gamma_t: Option<f32>,
 }
 
 /// Result of a [`solve_with_result`] call.
@@ -24,25 +29,107 @@ pub struct SolveResult {
     pub num_iterations: u32,
 }
 
+/// The cumulative strategy forgets what came before this iteration.
+const AVERAGE_RESET: u32 = 16;
+
+/// The cumulative strategy takes one of this many strategies. The ones between them are almost the
+/// same, so the average needs as many iterations, and each one moves less memory.
+const AVERAGE_EVERY: u32 = 2;
+
 impl DiscountParams {
+    /// Discounted CFR with a schedule that changes with the iterations. It was chosen by measuring
+    /// the iterations to 0.1% and 0.05% of the pot on eleven flops and turns: see
+    /// `docs/discount-schedule.md`.
     pub fn new(current_iteration: u32) -> Self {
-        // 0, 1, 4, 16, 64, 256, ...
-        let nearest_lower_power_of_4 = match current_iteration {
-            0 => 0,
-            x => 1 << ((x.leading_zeros() ^ 31) & !1),
+        let t = current_iteration as f64;
+
+        // The first iterations are far from the equilibrium: a low exponent forgets them sooner.
+        let alpha = 1.1 + 0.9 * (t / 300.0).min(1.0);
+        let pow_alpha = (t - 1.0).max(0.0).powf(alpha);
+
+        // Forgetting the negative regrets lets an action come back soon, but keeps bad actions
+        // coming back when the solve is almost done.
+        let beta_t = if current_iteration <= 30 {
+            0.5
+        } else {
+            let pow_beta = t.powf(0.4);
+            pow_beta / (pow_beta + 1.0)
         };
 
-        let t_alpha = (current_iteration as i32 - 1).max(0) as f64;
-        let t_gamma = (current_iteration - nearest_lower_power_of_4) as f64;
-
-        let pow_alpha = t_alpha * t_alpha.sqrt();
-        let pow_gamma = (t_gamma / (t_gamma + 1.0)).powi(3);
+        let gamma_t = (current_iteration % AVERAGE_EVERY == 0).then(|| {
+            let last_reset = if current_iteration < AVERAGE_RESET {
+                0
+            } else {
+                AVERAGE_RESET
+            };
+            let taken = ((current_iteration - last_reset) / AVERAGE_EVERY) as f64;
+            (taken / (taken + 1.0)).powi(4) as f32
+        });
 
         Self {
             alpha_t: (pow_alpha / (pow_alpha + 1.0)) as f32,
-            beta_t: 0.5,
-            gamma_t: pow_gamma as f32,
+            beta_t: beta_t as f32,
+            gamma_t,
         }
+    }
+}
+
+/// Decides after which iterations a solve measures its exploitability, which costs about as much as
+/// an iteration: few times while it is far from the target, and every 10 iterations when it is near.
+///
+/// [`solve_with_result`] uses it. For a loop of [`solve_step`] that must take the same iterations:
+///
+/// ```ignore
+/// let mut checks = ExploitabilityChecks::new(target);
+/// for t in 0..max_num_iterations {
+///     if exploitability <= target {
+///         break;
+///     }
+///     solve_step(&game, t);
+///     if checks.is_due(t + 1) || t + 1 == max_num_iterations {
+///         exploitability = compute_exploitability(&game);
+///         checks.record(t + 1, exploitability);
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ExploitabilityChecks {
+    target: f32,
+    /// The lowest exploitability so far and its iterations.
+    lowest: (f32, u32),
+    next: u32,
+}
+
+impl ExploitabilityChecks {
+    const STEP: u32 = 10;
+
+    /// For a solve that ends at `target_exploitability`.
+    pub fn new(target_exploitability: f32) -> Self {
+        Self {
+            target: target_exploitability,
+            lowest: (f32::INFINITY, 0),
+            next: Self::STEP,
+        }
+    }
+
+    /// Whether to measure it after `num_iterations` iterations.
+    pub fn is_due(&self, num_iterations: u32) -> bool {
+        num_iterations >= self.next
+    }
+
+    /// Takes the exploitability after `num_iterations` iterations, and chooses the next check.
+    pub fn record(&mut self, num_iterations: u32, exploitability: f32) {
+        // Discounted CFR has setbacks, so the last one can say little about how far the target is.
+        if exploitability < self.lowest.0 {
+            self.lowest = (exploitability, num_iterations);
+        }
+        // The exploitability falls with an exponent between 1.5 and 2.5 of the iterations. With 3 the
+        // check is before the target. Without a target the ratio is infinite.
+        let (lowest, at) = self.lowest;
+        let ratio = (lowest / self.target.max(0.0)).max(1.0) as f64;
+        let ahead = (at as f64 * ratio.cbrt()).min(2.0 * num_iterations as f64);
+        let least = num_iterations / Self::STEP + 1;
+        self.next = Self::STEP * least.max(ahead as u32 / Self::STEP);
     }
 }
 
@@ -91,6 +178,7 @@ pub fn solve_with_result<T: Game>(
     let mut root = game.root();
     let mut exploitability = compute_exploitability(game);
     let mut num_iterations = 0;
+    let mut checks = ExploitabilityChecks::new(target_exploitability);
 
     if print_progress {
         print!("iteration: 0 / {max_num_iterations} ");
@@ -119,8 +207,9 @@ pub fn solve_with_result<T: Game>(
         }
         num_iterations = t + 1;
 
-        if (t + 1) % 10 == 0 || t + 1 == max_num_iterations {
+        if checks.is_due(t + 1) || t + 1 == max_num_iterations {
             exploitability = compute_exploitability(game);
+            checks.record(t + 1, exploitability);
         }
 
         if print_progress {
@@ -295,24 +384,26 @@ fn solve_recursive<T: Game>(
 
         if game.is_compression_enabled() {
             // update the cumulative strategy
-            let scale = node.strategy_scale();
-            let decoder = params.gamma_t * scale / u16::MAX as f32;
-            let cum_strategy = node.strategy_compressed_mut();
+            if let Some(gamma) = params.gamma_t {
+                let scale = node.strategy_scale();
+                let decoder = gamma * scale / u16::MAX as f32;
+                let cum_strategy = node.strategy_compressed_mut();
 
-            strategy.iter_mut().zip(&*cum_strategy).for_each(|(x, y)| {
-                *x += (*y as f32) * decoder;
-            });
+                strategy.iter_mut().zip(&*cum_strategy).for_each(|(x, y)| {
+                    *x += (*y as f32) * decoder;
+                });
 
-            if !locking.is_empty() {
-                strategy.iter_mut().zip(locking).for_each(|(d, s)| {
-                    if s.is_sign_positive() {
-                        *d = 0.0;
-                    }
-                })
+                if !locking.is_empty() {
+                    strategy.iter_mut().zip(locking).for_each(|(d, s)| {
+                        if s.is_sign_positive() {
+                            *d = 0.0;
+                        }
+                    })
+                }
+
+                let new_scale = encode_unsigned_slice(cum_strategy, &strategy);
+                node.set_strategy_scale(new_scale);
             }
-
-            let new_scale = encode_unsigned_slice(cum_strategy, &strategy);
-            node.set_strategy_scale(new_scale);
 
             // update the cumulative regret
             let scale = node.regret_scale();
@@ -340,11 +431,12 @@ fn solve_recursive<T: Game>(
             node.set_regret_scale(new_scale);
         } else {
             // update the cumulative strategy
-            let gamma = params.gamma_t;
-            let cum_strategy = node.strategy_mut();
-            cum_strategy.iter_mut().zip(&strategy).for_each(|(x, y)| {
-                *x = *x * gamma + *y;
-            });
+            if let Some(gamma) = params.gamma_t {
+                let cum_strategy = node.strategy_mut();
+                cum_strategy.iter_mut().zip(&strategy).for_each(|(x, y)| {
+                    *x = *x * gamma + *y;
+                });
+            }
 
             // update the cumulative regret
             let (alpha, beta) = (params.alpha_t, params.beta_t);
@@ -482,4 +574,61 @@ fn regret_matching_compressed(regret: &[i16], num_actions: usize) -> Vec<f32> {
     });
 
     strategy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_average_skips_iterations_and_forgets_the_first_ones() {
+        let gamma = |t| DiscountParams::new(t).gamma_t;
+        assert_eq!(gamma(0), Some(0.0));
+        assert_eq!(gamma(2), Some(1.0 / 16.0));
+        assert_eq!(gamma(AVERAGE_RESET), Some(0.0));
+        assert_eq!(gamma(AVERAGE_RESET + AVERAGE_EVERY), Some(1.0 / 16.0));
+        assert!((0..100).all(|t| gamma(t).is_some() == (t % AVERAGE_EVERY == 0)));
+    }
+
+    #[test]
+    fn the_first_iterations_leave_no_positive_regrets() {
+        let alpha = |t| DiscountParams::new(t).alpha_t;
+        assert_eq!((alpha(0), alpha(1)), (0.0, 0.0));
+        assert!((2..1000).all(|t| 0.0 < alpha(t) && alpha(t) <= alpha(t + 1) && alpha(t) <= 1.0));
+    }
+
+    /// Iterations after which a solve measures an exploitability of `curve`, until the target.
+    fn checked(target: f32, max: u32, curve: impl Fn(u32) -> f32) -> Vec<u32> {
+        let mut checks = ExploitabilityChecks::new(target);
+        let mut found = Vec::new();
+        for n in 1..=max {
+            if checks.is_due(n) {
+                found.push(n);
+                checks.record(n, curve(n));
+                if curve(n) <= target {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn checks_get_closer_near_the_target() {
+        // 0.1 after 220 iterations
+        let falls = |n: u32| 0.1 * (220.0 / n as f32).powi(2);
+        assert_eq!(
+            checked(0.1, 1000, falls),
+            [10, 20, 40, 80, 150, 190, 200, 210, 220]
+        );
+        // A setback at a check does not delay the next ones.
+        let jumps = |n: u32| falls(n) * if n == 190 { 50.0 } else { 1.0 };
+        assert_eq!(checked(0.1, 1000, jumps), checked(0.1, 1000, falls));
+        // Without a target they are for whoever looks at the progress.
+        assert_eq!(checked(0.0, 100, falls), [10, 20, 40, 80]);
+        assert_eq!(
+            checked(-1.0, 100, |_| 0.0),
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+        );
+    }
 }
