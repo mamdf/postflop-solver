@@ -309,7 +309,8 @@ impl Cuda {
 
     unsafe fn load_kernels(&self) -> Result<Bank, GpuError> {
         // a copy, because the image must be aligned
-        let bytes = KERNELS_IMAGE;
+        let other = std::env::var("PFS_KERNELS").ok().map(|p| std::fs::read(p).unwrap());
+        let bytes = other.as_deref().unwrap_or(KERNELS_IMAGE);
         let mut image = vec![0u64; bytes.len().div_ceil(8)];
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), image.as_mut_ptr() as *mut u8, bytes.len());
         let mut log = vec![0u8; 8192];

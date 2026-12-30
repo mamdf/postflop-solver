@@ -19,7 +19,8 @@
 
 // `M_REGRETS` is `M_SOLVE` in the iterations that the average strategy skips.
 enum { M_SOLVE = 0, M_EV = 1, M_BEST = 2, M_SAVE = 3, M_REGRETS = 4 };
-constexpr bool solves(int mode) { return mode == M_SOLVE || mode == M_REGRETS; }
+template <int MODE>
+constexpr bool SOLVES = MODE == M_SOLVE || MODE == M_REGRETS;
 
 // Shared memory of a block, in words. `SharedLayout` in `src/game/gpu/abi.rs` must match.
 #define SHARED_FIXED (32 + 4 * PFS_CARDS)
@@ -108,8 +109,18 @@ struct Pair<true> {
 template <>
 struct Pair<false> {
     u32 q;
+#ifdef X_BIAS
+    METHOD static float low(u32 x, float bias) { return from_bits((x & 0xffff) | 0x4b000000u) - bias; }
+    METHOD static float high(u32 x, float bias) { return from_bits((x >> 16) | 0x4b000000u) - bias; }
+    METHOD float sum(int k) const { return k ? high(q, 8388608.f) : low(q, 8388608.f); }
+    METHOD float regret(int k) const {
+        const u32 x = q ^ 0x80008000u;
+        return k ? high(x, 8421376.f) : low(x, 8421376.f);
+    }
+#else
     METHOD float regret(int k) const { return (float)(i16)(q >> (16 * k)); }
     METHOD float sum(int k) const { return (float)(u16)(q >> (16 * k)); }
+#endif
 };
 // From two floats. The 16-bit integers are in their low bits.
 FN void pack(Pair<true>& to, float x, float y) { to.q[0] = x; to.q[1] = y; }
@@ -542,6 +553,9 @@ FN void best_node(const Node& nd, Acts acts, Value value, u32 used, LV<f4>& v, u
     }
 }
 
+template <u32 N>
+struct Fresh { float v[N]; };
+
 // A node where the traverser acts: its values from those of its actions, `value(t, act)`, and the
 // update of its regrets and, when it has a weight, of its average strategy. `M_SAVE` stores the
 // values of the actions instead of regrets.
@@ -554,9 +568,15 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                  u32 threads) {
     const u32 na = N ? N : nd.na;
     const bool locked = GENERAL && nd.lock;
-    constexpr bool SOLVE = solves(MODE), AVERAGE = MODE == M_SOLVE;
+    constexpr bool SOLVE = SOLVES<MODE>, AVERAGE = MODE == M_SOLVE;
     LV<Row<F32, N>> row;
     LV<float> rmax, da, db;
+#ifdef X_ONCE
+    constexpr bool ONCE = !F32 && MODE == M_REGRETS && N > 0 && N <= X_ONCE;
+#else
+    constexpr bool ONCE = false;
+#endif
+    LV<Fresh<ONCE ? 4 * N : 1>> fresh;
 
     auto lock = [&](u32 t, u32 a) {
         return locked ? locked_action(nd, t, na, a) : zero_f4();
@@ -578,6 +598,7 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
             Row<F32, N> sums;
             row[t].load(SOLVE ? nd.regret : nd.strat, t, na);
             if (AVERAGE) sums.load(nd.strat, t, na);
+            u32 changed = 0;
             if (SOLVE) {
                 const float unit = F32 ? 1.f : ptr<float>(nd.scale)[t / 32] * (1.f / 32767.f);
                 da[t] = (GENERAL ? p.alpha : p.alpha - p.beta) * unit;
@@ -628,6 +649,12 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                     if (!AVERAGE) continue;
                     Pair<F32> to;
                     pack(to, s[0], s[1]);
+#ifdef X_KEEP
+                    if (!F32) {
+                        const Pair<F32> old = sums.get(h, a);
+                        changed |= reinterpret_cast<const u32&>(to) ^ reinterpret_cast<const u32&>(old);
+                    }
+#endif
                     sums.put(h, a, to);
                 }
                 v[t].v[2 * h] = sum[0];
@@ -638,11 +665,18 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                     const Pair<F32> x = row[t].get(h, a);
                     const f4 y = value(t, acts.template get<N>(a)), l = lock(t, a);
                     UNROLL_ALL
-                    for (u32 k = 0; k < 2; k++)
-                        m = fmaxf_(m, fabsf_(regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l)));
+                    for (u32 k = 0; k < 2; k++) {
+                        const float r = regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l);
+                        if (ONCE) fresh[t].v[(2 * h + k) * N + a] = r;
+                        m = fmaxf_(m, fabsf_(r));
+                    }
                 }
             }
+#ifdef X_KEEP
+            if (AVERAGE && (F32 || N == 0 || changed)) sums.store(nd.strat, t, na);
+#else
             if (AVERAGE) sums.store(nd.strat, t, na);
+#endif
             rmax[t] = m;
         }
     }
@@ -671,11 +705,15 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                 UNROLL(N)
                 for (u32 a = 0; a < na; a++) {
                     const Pair<F32> x = row[t].get(h, a);
-                    const f4 y = value(t, acts.template get<N>(a)), l = lock(t, a);
+                    f4 y, l;
+                    if (!ONCE) {
+                        y = value(t, acts.template get<N>(a));
+                        l = lock(t, a);
+                    }
                     float r[2];
                     UNROLL_ALL
                     for (u32 k = 0; k < 2; k++) {
-                        r[k] = regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l);
+                        r[k] = ONCE ? fresh[t].v[(2 * h + k) * N + a] : regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l);
                         // Adding 1.5 * 2^23 does the same for signed integers.
                         if (!F32) r[k] = fma_(r[k], unit, 12582912.f);
                     }
@@ -804,6 +842,21 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
     const RiverActs acts = {op};
     LV<f4> v;
     auto reach = [&](u32 t) { return load_f4(sh.vector(op.reach, t)); };
+#ifdef X_L1
+    if (op.flags & (NODE_FOLD | NODE_SHOWDOWN)) {
+        const bool own = op.flags & NODE_OWN;
+        PAR(t) {
+            if (t < (own ? n.sp : n.so)) {
+                const u64 row = t * op.na * (F32 ? 16 : 8);
+                if (SOLVES<MODE>) touch_near(nd.regret + row);
+                if (own ? MODE != M_REGRETS && MODE != M_BEST : !SOLVES<MODE>) touch_near(nd.strat + row);
+#ifdef X_SCALE
+                if (!F32 && SOLVES<MODE> && own && t % 32 == 0) touch_near(nd.scale + t / 8);
+#endif
+            }
+        }
+    }
+#endif
     if (op.flags & NODE_OWN) {
         const bool ends = op.flags & (NODE_FOLD | NODE_SHOWDOWN);
         if (ends) {
@@ -825,7 +878,7 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
         if (ends && p.sp > p.so) SYNC;
     } else {
         auto child = [&](u32 t, const Act& act, const f4& q) { store_f4(sh.vector(act.a, t), q); };
-        opponent_node<F32, !solves(MODE), true, GENERAL>(p, nd, tab, n, acts, sh, hands, reach, v,
+        opponent_node<F32, !SOLVES<MODE>, true, GENERAL>(p, nd, tab, n, acts, sh, hands, reach, v,
                                                            child, threads);
     }
     if (op.cfv == PFS_NO_VECTOR) return;
@@ -849,8 +902,12 @@ FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
     PAR(t) {
         if (4 * t < (own ? p.sp : p.so)) {
             const u64 row = at + t * op.na * (F32 ? 16 : 8);
-            if (solves(MODE)) touch(op.regret + row);
-            if (own ? MODE != M_REGRETS && MODE != M_BEST : !solves(MODE)) touch(op.strat + row);
+            if (SOLVES<MODE>) touch(op.regret + row);
+            if (own ? MODE != M_REGRETS && MODE != M_BEST : !SOLVES<MODE>) touch(op.strat + row);
+#ifdef X_SCALE
+            if (!F32 && SOLVES<MODE> && own && t % 32 == 0)
+                touch(op.scale + 4 * (board * ((p.sp + PFS_CHUNK - 1) / PFS_CHUNK) + t / 32));
+#endif
         }
     }
 }
