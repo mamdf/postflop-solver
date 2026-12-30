@@ -23,7 +23,7 @@ pub(super) struct Host;
 
 impl Host {
     pub fn new() -> Self {
-        let mut sizes = [0u32; 6];
+        let mut sizes = [0u32; 7];
         unsafe { pfs_abi_sizes(sizes.as_mut_ptr()) };
         let expected = [
             std::mem::size_of::<NodeDesc>(),
@@ -31,6 +31,7 @@ impl Host {
             std::mem::size_of::<LineDesc>(),
             std::mem::size_of::<BoardDesc>(),
             std::mem::size_of::<RiverOp>(),
+            std::mem::size_of::<RunDesc>(),
             std::mem::size_of::<Params>(),
         ];
         assert_eq!(

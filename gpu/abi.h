@@ -87,6 +87,18 @@ struct LineDesc {
     u32 pad;
 };
 
+// An all-in on the turn or before: a line of the river without decisions. The river cards are
+// already added up in the equity tables.
+struct RunDesc {
+    u32 up_reach, up_cfv;   // as in `LineDesc`. PFS_NONE: no line
+    float win, lose, tie;   // payoffs, times the probability of a river card
+    u32 pad;
+};
+
+// Lines that a block of `runout_*` handles, and river cards that two hands leave.
+#define PFS_RUN_LINES 8
+#define PFS_RIVER_CARDS 44
+
 struct BoardDesc {
     u32 parent;  // board of the parent street
     u32 tab;     // row of the hand tables
@@ -114,6 +126,11 @@ struct Params {
     u64 back;                     // u16: hand of the child board, per parent board and card
     u64 back_board;               // u32: child board, per parent board and card, ascending
     u64 first_child;              // u32: per parent board, and the end
+    // Equity tables: per turn board, hand of the traverser and hand of the opponent, the river cards
+    // that win (u8) and that lose (u8, plus 128 when the hands share no card).
+    u64 equity, runs;
+    u64 back_opp;                 // as `back`
+    u64 up_cards_own, up_cards_opp;
     // Locks: row of `lock_data` per node row and board.
     u64 lock_index, lock_data;
     u32 node0, n_nodes;           // nodes, or lines, of this launch

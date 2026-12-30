@@ -196,6 +196,8 @@ pub(super) struct StreetPass {
     /// they need at once.
     pub ops: Vec<RiverOp>,
     pub river_slots: usize,
+    /// River only: the lines without decisions, in groups of `RUN_LINES`.
+    pub runs: Vec<RunDesc>,
     /// Vectors per board in the reach and value buffers of the street.
     pub reach_slots: u32,
     pub cfv_slots: u32,
@@ -473,6 +475,18 @@ impl StreetPass {
         let mut lines = Vec::new();
         for line in &street.lines {
             let (up_reach, up_cfv) = line.up(up);
+            if let Kind::Showdown = street.nodes[line.root].kind {
+                let pay = payoff(game, street.nodes[line.root].arena[0], own);
+                b.pass.runs.push(RunDesc {
+                    up_reach,
+                    up_cfv,
+                    win: pay.win as f32,
+                    lose: pay.lose as f32,
+                    tie: pay.tie as f32,
+                    pad: 0,
+                });
+                continue;
+            }
             let op0 = b.pass.ops.len() as u32;
             let reach = b.take();
             let out = b.emit(line.root, reach, true, None);
@@ -494,6 +508,8 @@ impl StreetPass {
             ));
         }
         b.pass.lines = lines;
+        let runs = b.pass.runs.len().next_multiple_of(RUN_LINES);
+        b.pass.runs.resize(runs, RunDesc::NONE);
         Ok(b.pass)
     }
 
@@ -503,7 +519,7 @@ impl StreetPass {
         // Loading the reach of a line and adding up its values costs about as much as a node.
         let cost = |line: &LineDesc| line.nops as u64 + 1;
         self.lines.sort_by_key(|line| std::cmp::Reverse(cost(line)));
-        let mut groups = vec![(0u64, Vec::new()); n.clamp(1, self.lines.len())];
+        let mut groups = vec![(0u64, Vec::new()); n.clamp(1, self.lines.len().max(1))];
         for line in &self.lines {
             let least = groups.iter_mut().min_by_key(|group| group.0);
             let least = least.expect("there is a group");
@@ -526,6 +542,7 @@ impl StreetPass {
             + std::mem::size_of_val(&self.slots[..])
             + std::mem::size_of_val(&self.lines[..])
             + std::mem::size_of_val(&self.ops[..])
+            + std::mem::size_of_val(&self.runs[..])
             + self.locked.len() * boards * 8) as u64
     }
 }
@@ -619,22 +636,6 @@ impl RiverBuilder<'_> {
     fn emit(&mut self, id: usize, reach: u32, last: bool, out: Option<u32>) -> u32 {
         let street = self.street;
         let ends = |op: &RiverOp| op.flags & (NODE_FOLD | NODE_SHOWDOWN) as u8 != 0;
-        let own_node = |b: &mut Self, children: &[usize], slots: &[(usize, u32)]| {
-            let mut op = b.op(id, children, slots);
-            slots.iter().for_each(|x| b.free(x.1));
-            let terminals = ends(&op);
-            // The values are written after everything is read. The last child freed the reach if
-            // this node does not read it.
-            if last && terminals {
-                b.free(reach);
-            }
-            let to = out.unwrap_or_else(|| b.take());
-            op.reach = if terminals { reach as u8 } else { 0 };
-            op.cfv = to as u8;
-            op.flags |= (NODE_OWN | if out.is_some() { NODE_ADD } else { 0 }) as u8;
-            b.pass.ops.push(op);
-            to
-        };
         match &street.nodes[id].kind {
             Kind::Action { player, children } if *player == self.own => {
                 // The child that needs most slots first: the results of the others would wait.
@@ -646,7 +647,19 @@ impl RiverBuilder<'_> {
                     let last = last_child && i + 1 == order.len();
                     slots.push((c, self.emit(c, reach, last, None)));
                 }
-                own_node(self, children, &slots)
+                let mut op = self.op(id, children, &slots);
+                slots.iter().for_each(|x| self.free(x.1));
+                // The values are written after everything is read. The last child freed the reach
+                // if this node does not read it.
+                if last && ends(&op) {
+                    self.free(reach);
+                }
+                let to = out.unwrap_or_else(|| self.take());
+                op.reach = if ends(&op) { reach as u8 } else { 0 };
+                op.cfv = to as u8;
+                op.flags |= (NODE_OWN | if out.is_some() { NODE_ADD } else { 0 }) as u8;
+                self.pass.ops.push(op);
+                to
             }
             Kind::Action { children, .. } => {
                 // Its reach is read before that of its children is written.
@@ -673,8 +686,7 @@ impl RiverBuilder<'_> {
                 }
                 to.expect("a node has actions")
             }
-            // An all-in that runs out to the river: a showdown right at the line's root.
-            _ => own_node(self, &[id], &[]),
+            _ => unreachable!("the parent handles its terminal children"),
         }
     }
 }

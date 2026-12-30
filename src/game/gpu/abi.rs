@@ -13,6 +13,9 @@ pub(super) const MAX_ACTIONS: usize = 16;
 pub(super) const RIVER_SLOTS: usize = 64;
 pub(super) const NO_SLOT: u8 = u8::MAX;
 
+/// Lines that a block of the run-out kernels handles.
+pub(super) const RUN_LINES: usize = 8;
+
 pub(super) const ACT_CHILD: u32 = 0;
 pub(super) const ACT_FOLD: u32 = 1;
 pub(super) const ACT_SHOWDOWN: u32 = 2;
@@ -36,6 +39,7 @@ unsafe impl Pod for NodeDesc {}
 unsafe impl Pod for ActDesc {}
 unsafe impl Pod for LineDesc {}
 unsafe impl Pod for RiverOp {}
+unsafe impl Pod for RunDesc {}
 unsafe impl Pod for BoardDesc {}
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,6 +102,29 @@ pub(super) struct LineDesc {
     pub pad: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(super) struct RunDesc {
+    pub up_reach: u32,
+    pub up_cfv: u32,
+    pub win: f32,
+    pub lose: f32,
+    pub tie: f32,
+    pub pad: u32,
+}
+
+impl RunDesc {
+    /// Fills a group.
+    pub const NONE: Self = Self {
+        up_reach: NONE,
+        up_cfv: NONE,
+        win: 0.0,
+        lose: 0.0,
+        tie: 0.0,
+        pad: 0,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub(super) struct BoardDesc {
@@ -133,6 +160,11 @@ pub(super) struct Params {
     pub back: u64,
     pub back_board: u64,
     pub first_child: u64,
+    pub equity: u64,
+    pub runs: u64,
+    pub back_opp: u64,
+    pub up_cards_own: u64,
+    pub up_cards_opp: u64,
     pub lock_index: u64,
     pub lock_data: u64,
     pub node0: u32,
@@ -172,6 +204,10 @@ kernels! {
     ChanceFwd = "chance_fwd",
     ChanceBwd = "chance_bwd",
     RiverSum = "river_sum",
+    Equity = "equity",
+    RunoutSymmetric = "runout_symmetric",
+    RunoutNoTie = "runout_no_tie",
+    RunoutTie = "runout_tie",
     FwdI16 = "fwd_i16",
     FwdF32 = "fwd_f32",
     FwdAvgI16 = "fwd_avg_i16",

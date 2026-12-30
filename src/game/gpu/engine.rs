@@ -35,6 +35,7 @@ struct PassBuffers {
     acts: Buffer,
     slots: Buffer,
     lines: Buffer,
+    runs: Buffer,
     lock_index: Buffer,
 }
 
@@ -80,6 +81,8 @@ pub struct GpuSolver {
     /// Vectors of the flop and turn. A game that begins on the river has a single entry, for the
     /// chance node that comes before it.
     vectors: Vec<Vectors>,
+    /// Cards that win and lose for each pair of hands, for each traverser.
+    equity: [Buffer; 2],
     /// Values of the river blocks, when several share a line and a turn board.
     river_parts: Buffer,
     /// Blocks per turn board, for each traverser.
@@ -111,7 +114,7 @@ struct Split {
 
 impl Split {
     fn new(pass: &mut StreetPass, blocks: usize, cards: usize) -> Self {
-        let lines = pass.lines.len();
+        let lines = pass.lines.len().max(1);
         // The lines of a group share the tables of a board, and the cards of a part share the sum
         // of their values.
         let groups = (blocks as f64 * lines as f64 / cards as f64).sqrt() * 0.5;
@@ -133,6 +136,8 @@ struct Layout {
     vectors: Vec<[usize; 2]>,
     split: [Split; 2],
     river_parts: usize,
+    /// Bytes of the equity table of each traverser.
+    equity: [usize; 2],
     /// Shared memory of a river block.
     shared: usize,
     compressed: bool,
@@ -194,11 +199,22 @@ impl Layout {
             }
         }
 
+        // Equity tables, if somebody can be all-in before the river.
+        let mut equity = [0; 2];
+        if river > 0 && !passes[0][river].runs.is_empty() {
+            let up = &tree.streets[river - 1].tables;
+            for (own, bytes) in equity.iter_mut().enumerate() {
+                let row = up.stride[own ^ 1].next_multiple_of(8);
+                *bytes = 2 * up.boards.len() * up.stride[own] * row;
+            }
+        }
+
         let element = if compressed { 2 } else { 4 };
         let mut bytes = 2 * element * tree.num_elements;
         if compressed {
             bytes += 4 * tree.num_scales;
         }
+        bytes += (equity[0] + equity[1]) as u64;
         bytes += 4 * (vectors.iter().flatten().sum::<usize>() + river_parts) as u64;
         for (i, street) in tree.streets.iter().enumerate() {
             bytes += street.tables.bytes();
@@ -211,6 +227,7 @@ impl Layout {
             vectors,
             split,
             river_parts,
+            equity,
             shared,
             compressed,
             bytes,
@@ -254,6 +271,7 @@ impl GpuSolver {
             vectors: sizes,
             split,
             river_parts,
+            equity,
             compressed,
             bytes,
             ..
@@ -283,6 +301,7 @@ impl GpuSolver {
             });
         }
         let river_parts = d.alloc(4 * river_parts)?;
+        let equity = [d.alloc_zeroed(equity[0])?, d.alloc_zeroed(equity[1])?];
 
         let mut tables = Vec::new();
         let mut locks = Vec::new();
@@ -299,6 +318,13 @@ impl GpuSolver {
             for (i, mut plan) in passes.into_iter().enumerate() {
                 let boards = streets[i].tables.boards.len();
                 let element = if compressed { 2 } else { 4 };
+                // The kernels do not apply the probability of the river cards to the reach.
+                let chance = if i > 0 { CHANCE[2] } else { CHANCE[0] };
+                for run in &mut plan.runs {
+                    for pay in [&mut run.win, &mut run.lose, &mut run.tie] {
+                        *pay *= chance;
+                    }
+                }
                 for op in &mut plan.ops {
                     let own_node = op.flags as u32 & NODE_OWN != 0;
                     let player = if own_node { own } else { own ^ 1 };
@@ -306,8 +332,6 @@ impl GpuSolver {
                     op.regret = regret.ptr() + element * op.regret;
                     op.strat = strat.ptr() + element * op.strat;
                     op.scale = rscale.ptr() + 4 * op.scale;
-                    // The kernel does not apply the probability of the river cards to the reach.
-                    let chance = if i > 0 { CHANCE[2] } else { CHANCE[0] };
                     for pay in [&mut op.af, &mut op.aw, &mut op.al, &mut op.at] {
                         *pay *= chance;
                     }
@@ -330,6 +354,7 @@ impl GpuSolver {
                     acts: d.upload_new(&plan.acts)?,
                     slots: d.upload_new(&plan.slots)?,
                     lines: d.upload_new(&plan.lines)?,
+                    runs: d.upload_new(&plan.runs)?,
                     lock_index: d.upload_new(&index)?,
                     plan,
                 });
@@ -350,7 +375,7 @@ impl GpuSolver {
             d.upload_new(&root_weights[1])?,
         ];
 
-        Ok(Self {
+        let solver = Self {
             compressed,
             raked: game.is_raked() || game.uses_custom_terminal_utility(),
             streets,
@@ -362,6 +387,7 @@ impl GpuSolver {
             strat_total: [0.0; 2],
             vectors,
             river_parts,
+            equity,
             split,
             locks,
             root_reach,
@@ -369,7 +395,29 @@ impl GpuSolver {
             vram_bytes: bytes,
             profile: Default::default(),
             device,
-        })
+        };
+        solver.fill_equity()?;
+        Ok(solver)
+    }
+
+    fn fill_equity(&self) -> Result<(), GpuError> {
+        let river = self.streets.len() - 1;
+        for own in 0..2 {
+            if self.equity[own].bytes() == 0 {
+                continue;
+            }
+            let params = self.params(own, river, Mode::Average);
+            let threads = 128;
+            let row = (params.up_so as usize).next_multiple_of(8);
+            self.launch(&Launch {
+                kernel: Kernel::Equity,
+                params: &params,
+                blocks: params.up_boards as usize * (params.up_sp as usize).div_ceil(threads),
+                threads,
+                shared: 2 * row,
+            })?;
+        }
+        self.device.sync()
     }
 
     /// Name of the GPU.
@@ -533,6 +581,7 @@ impl GpuSolver {
     fn river(&self, own: usize, i: usize, mode: Mode) -> Result<(), GpuError> {
         let mut params = self.params(own, i, mode);
         let plan = &self.passes[own][i].plan;
+        self.runouts(params, &plan.runs)?;
         let lines = plan.lines.len();
         let general = params.alpha == 0.0 || !plan.locked.is_empty();
         params.n_nodes = lines as u32;
@@ -563,6 +612,28 @@ impl GpuSolver {
             })?;
         }
         Ok(())
+    }
+
+    /// All-ins that wait for the river.
+    fn runouts(&self, mut params: Params, runs: &[RunDesc]) -> Result<(), GpuError> {
+        params.n_groups = (runs.len() / RUN_LINES) as u32;
+        let kernel = if runs.iter().any(|run| run.tie != 0.0) {
+            Kernel::RunoutTie
+        } else if runs.iter().any(|run| run.win != -run.lose) {
+            Kernel::RunoutNoTie
+        } else {
+            Kernel::RunoutSymmetric
+        };
+        let hands = params.up_sp as usize;
+        let threads = hands.next_multiple_of(32).min(512);
+        let row = (params.up_so as usize).next_multiple_of(8);
+        self.launch(&Launch {
+            kernel,
+            params: &params,
+            blocks: params.up_boards as usize * params.n_groups as usize * hands.div_ceil(threads),
+            threads,
+            shared: 4 * RUN_LINES * row,
+        })
     }
 
     fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
@@ -643,6 +714,9 @@ impl GpuSolver {
             back: t.back[own].ptr(),
             back_board: t.back_board.ptr(),
             first_child: t.first_child.ptr(),
+            equity: self.equity[own].ptr(),
+            runs: pass.runs.ptr(),
+            back_opp: t.back[opp].ptr(),
             lock_index: pass.lock_index.ptr(),
             lock_data: self.locks[i].ptr(),
             n_boards: tables.boards.len() as u32,
@@ -667,6 +741,8 @@ impl GpuSolver {
             p.up_boards = boards.boards.len() as u32;
             p.up_so = boards.stride[opp] as u32;
             p.up_sp = boards.stride[own] as u32;
+            p.up_cards_own = self.tables[up].cards[own].ptr();
+            p.up_cards_opp = self.tables[up].cards[opp].ptr();
         }
         if let Mode::Solve {
             alpha,
