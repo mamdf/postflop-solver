@@ -187,8 +187,8 @@ kernels! {
 }
 
 /// Shared memory of a block that evaluates terminal nodes, in bytes (`struct Shared` in
-/// `kernels.cu`). `largest`: the longest hand vector that the block handles.
-pub(super) fn shared_bytes(opponent_stride: usize, largest: usize, river_slots: usize) -> usize {
+/// `kernels.cu`). `slots`: the total length of the vectors of the river.
+pub(super) fn shared_bytes(opponent_stride: usize, largest: usize, slots: usize) -> usize {
     let fixed = 2 * 32 + 3 * CARD_STARTS + 2;
-    4 * (fixed + largest + 4 + 2 * opponent_stride + 4 + river_slots * largest)
+    4 * (fixed + largest + 4 + 2 * opponent_stride + 4 + slots)
 }

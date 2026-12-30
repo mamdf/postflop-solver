@@ -103,6 +103,15 @@ impl Device {
         }
     }
 
+    /// Largest shared memory of a block, in bytes.
+    pub fn max_shared(&self) -> usize {
+        match self {
+            Device::Cuda(cuda) => cuda.max_shared(),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => usize::MAX,
+        }
+    }
+
     pub fn alloc_zeroed(&self, bytes: usize) -> Result<Buffer, GpuError> {
         let buffer = self.alloc(bytes)?;
         if let (Device::Cuda(cuda), true) = (self, bytes > 0) {

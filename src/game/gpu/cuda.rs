@@ -69,12 +69,15 @@ api! {
         Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle,
         *mut *mut c_void, *mut *mut c_void
     );
+    function_attribute = "cuFuncSetAttribute"(Handle, c_int, c_int);
     error_name = "cuGetErrorName"(CuResult, *mut *const c_char);
 }
 
 const OUT_OF_MEMORY: CuResult = 2;
 const SCHED_BLOCKING_SYNC: c_uint = 4;
 const COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+const MAX_DYNAMIC_SHARED_SIZE: c_int = 8;
 const JIT_ERROR_LOG_BUFFER: c_int = 5;
 const JIT_ERROR_LOG_BUFFER_SIZE: c_int = 6;
 
@@ -87,6 +90,7 @@ pub(super) struct Cuda {
     context: Handle,
     kernels: Vec<Handle>,
     name: String,
+    max_shared: usize,
     staging: Mutex<*mut c_void>,
 }
 
@@ -143,6 +147,9 @@ impl Cuda {
                 )));
             }
 
+            let mut max_shared = 0;
+            (api.device_attribute)(&mut max_shared, MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device);
+
             let mut context = std::ptr::null_mut();
             let code = (api.ctx_create)(&mut context, SCHED_BLOCKING_SYNC, device);
             if code != 0 {
@@ -153,6 +160,7 @@ impl Cuda {
                 context,
                 kernels: Vec::new(),
                 name,
+                max_shared: max_shared as usize,
                 staging: Mutex::new(std::ptr::null_mut()),
             };
             cuda.load_kernels()?;
@@ -198,6 +206,10 @@ impl Cuda {
             let mut function = std::ptr::null_mut();
             let code = (self.api.module_function)(&mut function, module, symbol.as_ptr());
             self.check(name, code)?;
+            // The default limit is 48 KB.
+            let max = self.max_shared as c_int;
+            let code = (self.api.function_attribute)(function, MAX_DYNAMIC_SHARED_SIZE, max);
+            self.check("cuFuncSetAttribute", code)?;
             self.kernels.push(function);
         }
         Ok(())
@@ -222,6 +234,11 @@ impl Cuda {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Largest shared memory of a block, in bytes.
+    pub fn max_shared(&self) -> usize {
+        self.max_shared
     }
 
     pub fn memory(&self) -> Result<(u64, u64), GpuError> {

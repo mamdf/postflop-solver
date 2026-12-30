@@ -129,6 +129,8 @@ struct Layout {
     vectors: Vec<[usize; 2]>,
     split: [Split; 2],
     river_parts: usize,
+    /// Shared memory of a river block.
+    shared: usize,
     compressed: bool,
     bytes: u64,
 }
@@ -158,7 +160,7 @@ impl Layout {
         let river = tree.streets.len() - 1;
         let mut vectors = vec![[0; 2]; river.max(1)];
         let mut split = [Split::default(), Split::default()];
-        let mut river_parts = 0;
+        let (mut river_parts, mut shared) = (0, 0);
         for own in 0..2 {
             let streets = &tree.streets;
             let [so, sp] = [own ^ 1, own].map(|p| move |i: usize| streets[i].tables.stride[p]);
@@ -180,8 +182,10 @@ impl Layout {
                 config.river_blocks.div_ceil(parents),
                 children.unwrap_or(1) as usize,
             );
+            let up = river.saturating_sub(1);
+            shared = shared.max(river_shared(pass, so(river), sp(river), so(up)));
             if split[own].parts > 1 {
-                let up = sp(river.saturating_sub(1));
+                let up = sp(up);
                 river_parts = river_parts.max(pass.lines.len() * parents * split[own].parts * up);
             }
         }
@@ -203,6 +207,7 @@ impl Layout {
             vectors,
             split,
             river_parts,
+            shared,
             compressed,
             bytes,
         })
@@ -224,6 +229,11 @@ impl GpuSolver {
         let device = open(config)?;
         let budget = config.budget(&device)?;
         let layout = Layout::new(game, config)?;
+        if layout.shared > device.max_shared() {
+            return Err(GpuError::Unsupported(
+                "the river tree has too many bet sizes for these ranges".into(),
+            ));
+        }
         if layout.bytes > budget {
             return Err(GpuError::OutOfMemory {
                 needed: layout.bytes,
@@ -242,6 +252,7 @@ impl GpuSolver {
             river_parts,
             compressed,
             bytes,
+            ..
         } = layout;
         let Tree {
             mut streets,
@@ -511,8 +522,8 @@ impl GpuSolver {
         let split = &self.split[own];
         params.n_groups = split.groups.len() as u32 - 1;
         params.n_parts = split.parts as u32;
-        let up = params.up_so.max(params.up_sp) as usize;
-        let longest = (params.so.max(params.sp) as usize).max(up);
+        let [so, sp, uso, usp] =
+            [params.so, params.sp, params.up_so, params.up_sp].map(|x| x as usize);
         self.launch(&Launch {
             kernel: match self.kernel_of(mode, RIVER) {
                 Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
@@ -521,15 +532,15 @@ impl GpuSolver {
             },
             params: &params,
             blocks: split.blocks() * params.up_boards as usize,
-            threads: threads_for(longest),
-            shared: shared_bytes(params.so as usize, longest, plan.river_slots),
+            threads: threads_for(so.max(sp).max(uso).max(usp)),
+            shared: river_shared(plan, so, sp, uso),
         })?;
         if split.parts > 1 {
             self.launch(&Launch {
                 kernel: Kernel::RiverSum,
                 params: &params,
                 blocks: lines * params.up_boards as usize,
-                threads: threads_for(params.up_sp as usize),
+                threads: threads_for(usp),
                 shared: 0,
             })?;
         }
@@ -969,6 +980,11 @@ fn lock_table(
         rows.insert(id, row);
     }
     (data, rows)
+}
+
+fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> usize {
+    let longest = so.max(sp);
+    shared_bytes(so, longest.max(up_so), plan.river_slots * longest)
 }
 
 /// Threads of a block: each one handles four hands.

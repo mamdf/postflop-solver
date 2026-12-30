@@ -27,7 +27,8 @@ struct Shared {
     u32* s;        // folding reach, then the prefix sums of the per-card lists
     u32* slots;    // vectors of the river
     u32 stride;
-    METHOD Shared(u32* m, u32 so, u32 largest) {
+    // `largest`: the longest vector that goes through `x`; `hands`: the length of a slot.
+    METHOD Shared(u32* m, u32 so, u32 largest, u32 hands = 0) {
         t0 = m;
         t1 = m + SCAN_TMP;
         cf = m + 2 * SCAN_TMP;
@@ -35,7 +36,7 @@ struct Shared {
         x = m + 2 * SCAN_TMP + 3 * (PFS_CARDS + 1) + 2;
         s = x + largest + 4;
         slots = s + 2 * so + 4;
-        stride = largest;
+        stride = hands;
     }
     METHOD float* slot(u32 i, u32 t) const {
         return reinterpret_cast<float*>(slots) + i * stride + 4 * t;
@@ -715,8 +716,8 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
     const u32 from = first + piece * n_boards / p.n_parts;
     const u32 to = first + (piece + 1) * n_boards / p.n_parts;
     const u32* cards = ptr<u32>(p.back_board) + (u64)pb * p.n_cards;
-    const u32 largest = so > sp ? (so > uso ? so : uso) : (sp > uso ? sp : uso);
-    Shared sh(mem, so, largest);
+    const u32 longest = so > sp ? so : sp;
+    Shared sh(mem, so, longest > uso ? longest : uso, longest);
     float* const xf = reinterpret_cast<float*>(sh.x);
     LV<Hands> hands;
     // Values of a line. With one part the sum is final; otherwise `river_sum` adds the parts.
