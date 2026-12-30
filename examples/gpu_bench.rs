@@ -3,7 +3,7 @@
 //! cargo run --release --features gpu --example gpu_bench -- [spot] [options]
 //!
 //! Options: --iterations N, --cpu N (iterations on the CPU, 0 skips it), --f32, --vram-gb X,
-//! --blocks N, --profile (time per kernel).
+//! --blocks N, --profile (time per kernel), --trace N (exploitability every N iterations).
 
 use postflop_solver::gpu::*;
 use postflop_solver::*;
@@ -128,6 +128,7 @@ fn main() {
     let mut config = GpuConfig::default();
     let (mut iterations, mut cpu_iterations, mut compressed) = (100u32, 5u32, true);
     let mut profile = false;
+    let mut trace = 0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -141,6 +142,7 @@ fn main() {
             "--vram-gb" => config.max_vram = Some((value() * (1u64 << 30) as f64) as u64),
             "--blocks" => config.river_blocks = value() as usize,
             "--f32" => compressed = false,
+            "--trace" => trace = value() as u32,
             "--profile" => profile = true,
             #[cfg(feature = "gpu-host")]
             "--host" => config.host = true,
@@ -186,6 +188,22 @@ fn main() {
             solver.vram_bytes() as f64 / (1u64 << 30) as f64,
             start.elapsed().as_secs_f64()
         );
+        let percent = |exploitability: f32| exploitability / spot.pot as f32 * 100.0;
+        if trace > 0 {
+            println!("  iterations: exploitability on the GPU and on the CPU");
+            for t in 0..cpu_iterations {
+                solver.step(t).unwrap();
+                solve_step(&game, t);
+                if (t + 1) % trace == 0 {
+                    let (a, b) = (
+                        solver.exploitability().unwrap(),
+                        compute_exploitability(&game),
+                    );
+                    println!("  {:6}: {:.4}% {:.4}%", t + 1, percent(a), percent(b));
+                }
+            }
+            continue;
+        }
         let start = Instant::now();
         for t in 0..iterations {
             solver.step(t).unwrap();

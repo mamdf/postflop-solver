@@ -258,6 +258,8 @@ impl Decode<()> for PostFlopGame {
         // game tree
         game.node_arena = Decode::decode(decoder)?;
 
+        game.count_memory();
+
         // initialization
         game.check_card_config().map_err(DecodeError::OtherString)?;
         game.init_card_fields();

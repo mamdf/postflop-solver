@@ -645,7 +645,18 @@ impl PostFlopGame {
     }
 
     /// Allocates the memory.
+    ///
+    /// # Panics
+    /// If it does not fit in [`memory_limit`](crate::memory_limit). See
+    /// [`try_allocate_memory`](Self::try_allocate_memory).
     pub fn allocate_memory(&mut self, enable_compression: bool) {
+        self.try_allocate_memory(enable_compression)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Allocates the memory, or returns an error and leaves the game as it was when it does not fit
+    /// in [`memory_limit`](crate::memory_limit).
+    pub fn try_allocate_memory(&mut self, enable_compression: bool) -> Result<(), String> {
         if self.state <= State::Uninitialized {
             panic!("Game is not successfully initialized");
         }
@@ -654,7 +665,7 @@ impl PostFlopGame {
             && self.storage_mode == BoardState::River
             && self.is_compression_enabled == enable_compression
         {
-            return;
+            return Ok(());
         }
 
         let num_bytes = if enable_compression { 2 } else { 4 };
@@ -663,6 +674,11 @@ impl PostFlopGame {
         {
             panic!("Memory usage exceeds maximum size");
         }
+
+        let bytes =
+            num_bytes * (2 * self.num_storage + self.num_storage_ip + self.num_storage_chance);
+        // The storage that it already has goes away first.
+        crate::memory::check("the game", bytes.saturating_sub(self.storage_bytes()))?;
 
         self.state = State::MemoryAllocated;
         self.is_compression_enabled = enable_compression;
@@ -677,11 +693,31 @@ impl PostFlopGame {
         self.storage2 = vec![0; storage_bytes];
         self.storage_ip = vec![0; storage_ip_bytes];
         self.storage_chance = vec![0; storage_chance_bytes];
+        self.count_memory();
 
         self.allocate_memory_nodes();
 
         self.storage_mode = BoardState::River;
         self.target_storage_mode = BoardState::River;
+        Ok(())
+    }
+
+    fn storage_bytes(&self) -> u64 {
+        [
+            &self.storage1,
+            &self.storage2,
+            &self.storage_ip,
+            &self.storage_chance,
+        ]
+        .iter()
+        .map(|storage| storage.len() as u64)
+        .sum()
+    }
+
+    /// Counts the memory of the game for the limit of the process.
+    pub(super) fn count_memory(&mut self) {
+        let bytes = self.storage_bytes() + vec_memory_usage(&self.node_arena);
+        self.held_memory.set(bytes);
     }
 
     /// Checks the card configuration.
@@ -863,11 +899,19 @@ impl PostFlopGame {
             return Err("Too many nodes".to_string());
         }
 
+        self.node_arena = Vec::new();
+        self.clear_storage();
+        self.count_memory();
+        crate::memory::check(
+            "the game tree",
+            mem::size_of::<PostFlopNode>() as u64 * total_num_nodes,
+        )?;
+
         self.num_nodes = num_nodes;
         self.node_arena = (0..total_num_nodes)
             .map(|_| MutexLike::new(PostFlopNode::default()))
             .collect::<Vec<_>>();
-        self.clear_storage();
+        self.count_memory();
 
         let mut info = BuildTreeInfo {
             turn_index: num_nodes[0] as usize,
@@ -931,6 +975,10 @@ impl PostFlopGame {
         baseline_oop: f64,
         baseline_ip: f64,
     ) -> Result<Vec<Option<TerminalIcmUtility>>, String> {
+        crate::memory::check(
+            "the ICM utility of each node",
+            (self.node_arena.len() * mem::size_of::<Option<TerminalIcmUtility>>()) as u64,
+        )?;
         let mut utilities = vec![None; self.node_arena.len()];
         let mut utility_cache = BTreeMap::<[i32; 2], TerminalIcmUtility>::new();
         let effective_stack = self.tree_config.effective_stack;

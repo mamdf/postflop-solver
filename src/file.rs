@@ -156,8 +156,8 @@ fn decode_from_std_read<D: Decode<()>, R: Read>(
 /// # Arguments
 ///
 /// - `reader`: The reader to read the data from.
-/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, no
-///   limit is set. If the estimated memory usage exceeds this value, `Err` is returned.
+/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, it is
+///   [`memory_limit`](crate::memory_limit). If the estimated memory usage exceeds this value, `Err` is returned.
 ///
 /// # Returns
 ///
@@ -193,10 +193,8 @@ pub fn load_data_from_std_read<T: FileData, R: Read>(
     }
 
     let estimated_memory_usage: u64 = decode_from_std_read(reader, "Failed to read memory usage")?;
-    if let Some(max_memory_usage) = max_memory_usage {
-        if estimated_memory_usage > max_memory_usage {
-            return Err("Estimated memory usage is too large".to_string());
-        }
+    if estimated_memory_usage > max_memory_usage.unwrap_or_else(crate::memory_limit) {
+        return Err("Estimated memory usage is too large".to_string());
     }
 
     let memo: String = decode_from_std_read(reader, "Failed to read memo")?;
@@ -222,8 +220,8 @@ pub fn load_data_from_std_read<T: FileData, R: Read>(
 /// # Arguments
 ///
 /// - `path`: The path to the file to load.
-/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, no
-///   limit is set. If the estimated memory usage exceeds this value, `Err` is returned.
+/// - `max_memory_usage`: The maximum memory usage allowed for the data (in bytes). If `None`, it is
+///   [`memory_limit`](crate::memory_limit). If the estimated memory usage exceeds this value, `Err` is returned.
 ///
 /// # Returns
 ///
