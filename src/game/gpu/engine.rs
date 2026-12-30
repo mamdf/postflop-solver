@@ -285,6 +285,13 @@ impl Layout {
                 bytes += 2 * (boards * street.tables.stride.iter().sum::<usize>()) as u64;
             }
         }
+        if std::env::var("LAYOUT").is_ok() {
+            for own in 0..2 {
+                let s = |p: usize| tree.streets.iter().map(|x| x.tables.stride[p]).collect::<Vec<_>>();
+                eprintln!("traverser {own}: opp {:?} own {:?} slots {:?} shared {} lines {} parts {}", s(own ^ 1), s(own),
+                    passes[own][river].river_slots, shared[own].bytes, passes[own][river].programs.len(), split[own].parts);
+            }
+        }
         Ok(Self {
             tree,
             passes,
@@ -673,7 +680,7 @@ impl GpuSolver {
         } else {
             (&plan.backward, self.kernel_of(mode, BACKWARD))
         };
-        let shared = SharedLayout::new(so, so, 0);
+        let shared = SharedLayout::new(so, 0, so, [0; 2]);
         params.sh_s = shared.s as u32;
         for level in levels {
             (params.node0, params.n_nodes) = (level.node0, level.num_nodes);
@@ -721,7 +728,7 @@ impl GpuSolver {
         let [so, sp, uso, usp] =
             [params.so, params.sp, params.up_so, params.up_sp].map(|x| x as usize);
         let shared = river_shared(plan, so, sp, uso);
-        (params.sh_s, params.sh_folds) = (shared.s as u32, shared.folds as u32);
+        params.sh_s = shared.s as u32;
         for program in &self.passes[own][i].programs {
             params.constants = program.constants.buffer.ptr();
             params.n_groups = program.num_groups;
@@ -918,8 +925,7 @@ impl TableBuffers {
 }
 
 fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> SharedLayout {
-    let longest = so.max(sp);
-    SharedLayout::new(longest, longest.max(up_so), plan.river_slots)
+    SharedLayout::new(so, sp, so.max(sp).max(up_so), plan.river_slots)
 }
 
 /// Threads of a block: each one handles four hands.

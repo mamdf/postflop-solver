@@ -67,3 +67,7 @@ required-features = ["gpu"]
 [[example]]
 name = "gpulab"
 required-features = ["gpu"]
+
+[[example]]
+name = "layout"
+required-features = ["gpu"]

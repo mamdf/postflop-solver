@@ -131,7 +131,7 @@ struct Params {
     u64 nodes, acts, slots, lines, boards;
     u64 constants;                // only for the host build
     u32 c_boards, c_lines, c_ops; // parts of the river program, in words
-    u32 sh_folds;                 // values of the folds, in words
+    u32 pad;
     // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`). Positions are byte offsets in
     // arrays of 32-bit words.
     u64 cards_own, cards_opp;     // u32: 8 * c1 | 8 * c2 << 16

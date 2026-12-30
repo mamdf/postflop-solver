@@ -179,7 +179,7 @@ pub(super) struct Params {
     pub c_boards: u32,
     pub c_lines: u32,
     pub c_ops: u32,
-    pub sh_folds: u32,
+    pub pad: u32,
     pub cards_own: u64,
     pub cards_opp: u64,
     pub same_own: u64,
@@ -265,43 +265,47 @@ kernels! {
 /// Shared memory of a block that evaluates terminal nodes (`struct Shared` in `kernels.cu`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SharedLayout {
-    /// First word of `Shared::s`, where the river also leaves the values of the showdowns.
+    /// First word of `Shared::x`, where the river also leaves the values of the showdowns.
+    x: usize,
+    /// First word of `Shared::s`, where the river also leaves the values of the folds.
     pub s: usize,
-    /// First word of the values of the folds.
-    pub folds: usize,
-    /// First word and length of the vectors of a river program.
-    pub slots: usize,
-    pub slot: usize,
+    /// First word and length of the opponent's reaches of a river program, and of the traverser's
+    /// values.
+    slots: [(usize, usize); 2],
     pub bytes: usize,
 }
 
 impl SharedLayout {
-    /// For vectors of up to `stride` hands. `largest`: the longest vector that goes through
-    /// `Shared::x`. `slots`: vectors of the river program.
-    pub fn new(stride: usize, largest: usize, slots: usize) -> Self {
+    /// For `so` hands of the opponent and `sp` of the traverser. `largest`: the longest vector that
+    /// goes through `Shared::x`. `slots`: reaches and values that the river program needs at once.
+    pub fn new(so: usize, sp: usize, largest: usize, slots: [usize; 2]) -> Self {
         let x = 32 + 4 * (ALL_CARDS + 1);
         let s = x + largest + 4;
-        let first = s + 2 * stride + 4;
+        let reach = s + sp.max(2 * so) + 4;
+        let values = reach + slots[0] * so;
         Self {
+            x,
             s,
-            folds: s + stride,
-            slots: first,
-            slot: stride,
-            bytes: 4 * (first + slots * stride),
+            slots: [(reach, so), (values, sp)],
+            bytes: 4 * (values + slots[1] * sp),
         }
     }
 
-    /// A slot as the kernels name it.
-    pub fn vector(&self, slot: usize) -> u16 {
-        vector_at(self.slots + slot * self.slot)
+    /// Slots as the kernels name them.
+    pub fn reach(&self, slot: u32) -> u16 {
+        vector_at(self.slots[0].0 + slot as usize * self.slots[0].1)
+    }
+
+    pub fn values(&self, slot: u32) -> u16 {
+        vector_at(self.slots[1].0 + slot as usize * self.slots[1].1)
     }
 
     pub fn show_values(&self) -> u16 {
-        vector_at(self.s)
+        vector_at(self.x)
     }
 
     pub fn fold_values(&self) -> u16 {
-        vector_at(self.folds)
+        vector_at(self.s)
     }
 }
 

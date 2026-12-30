@@ -1,7 +1,7 @@
 use postflop_solver::gpu::*;
 use postflop_solver::*;
 use std::sync::atomic::Ordering::Relaxed;
-fn spot(name: &str) -> (PostFlopGame, f32) {
+pub fn spot(name: &str) -> (PostFlopGame, f32) {
     let (flop, turn, pot, stack, r0, r1, sizes, donk): (&str, &str, i32, i32, &str, &str, (&str, &str), bool) = match name {
         "SB003" => ("AsKd7s", "", 200, 900, "AA,KK,QQ,JJ,TT,99,AKs,AQs,AJs,ATs,A5s,A4s,KQs,KJs,QJs,JTs,AKo,AQo,KQo",
             "QQ,JJ,TT,99,88,77,66,AQs,AJs,ATs,A9s,A5s,A4s,KQs,KJs,KTs,QJs,QTs,JTs,T9s,98s,87s,AQo,AJo,KQo", ("50%", "50%"), true),

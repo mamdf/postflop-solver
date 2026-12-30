@@ -26,8 +26,9 @@ struct Shared {
     u32* cf;    // folding reach per card (the first word of each pair)
     u32* ends;  // running sums at the beginning and at the end of each card's list
     u32* x;     // reach at a terminal node, then its prefix sums by strength
-    u32* s;     // folding reach, then the prefix sums of the per-card lists; the river also leaves
-                // here the values of the traverser's showdowns and folds
+    u32* s;     // folding reach, then the prefix sums of the per-card lists
+                // The river also leaves the values of the traverser's showdowns in `x`, and those of
+                // the folds in `s`.
     METHOD Shared(const Params& p, u32* m)
         : tmp(m), cf(m + 32), ends(m + 32 + 2 * PFS_CARDS), x(m + SHARED_FIXED), s(m + p.sh_s) {}
     // Hands of thread `t` in a vector of a river program.
@@ -540,7 +541,8 @@ FN void best_node(const Node& nd, Acts acts, Value value, u32 used, LV<f4>& v, u
 }
 
 // A node where the traverser acts: its values from those of its actions, `value(t, act)`, and the
-// update of its regrets and strategy. `M_SAVE` stores the values of the actions instead of regrets.
+// update of its regrets and, when it has a weight, of its average strategy. `M_SAVE` stores the
+// values of the actions instead of regrets.
 //
 // `GENERAL` is for locked nodes and for the iterations that erase the positive regrets. A pure
 // strategy must then leave a regret of exactly 0, or the sign of a rounding error would choose the
@@ -550,6 +552,7 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                  u32 threads) {
     const u32 na = N ? N : nd.na;
     const bool locked = GENERAL && nd.lock;
+    const bool average = MODE == M_SOLVE && p.gain != 0.f;
     LV<Row<F32, N>> row;
     LV<float> rmax, da, db;
 
@@ -572,8 +575,8 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
         if (t < used) {
             Row<F32, N> sums;
             row[t].load(MODE == M_SOLVE ? nd.regret : nd.strat, t, na);
+            if (average) sums.load(nd.strat, t, na);
             if (MODE == M_SOLVE) {
-                sums.load(nd.strat, t, na);
                 const float unit = F32 ? 1.f : ptr<float>(nd.scale)[t / 32] * (1.f / 32767.f);
                 da[t] = (GENERAL ? p.alpha : p.alpha - p.beta) * unit;
                 db[t] = p.beta * unit;
@@ -614,13 +617,13 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                     for (u32 k = 0; k < 2; k++) {
                         const float q = prob(x, k, l);
                         sum[k] = fma_(q, y.v[2 * h + k], sum[k]);
-                        if (MODE != M_SOLVE) continue;
+                        if (!average) continue;
                         s[k] = fma_(sums.get(h, a).sum(k), p.keep, q * p.gain);
                         if (!F32 && locked && l.v[2 * h + k] >= 0.f) s[k] = 0.f;
                         // Adding 2^23 rounds to an integer and leaves it in the low bits.
                         if (!F32) s[k] += 8388608.f;
                     }
-                    if (MODE != M_SOLVE) continue;
+                    if (!average) continue;
                     Pair<F32> to;
                     pack(to, s[0], s[1]);
                     sums.put(h, a, to);
@@ -637,7 +640,7 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                         m = fmaxf_(m, fabsf_(regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l)));
                 }
             }
-            if (MODE == M_SOLVE) sums.store(nd.strat, t, na);
+            if (average) sums.store(nd.strat, t, na);
             rmax[t] = m;
         }
     }
@@ -808,9 +811,9 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
             PAR(t) {
                 if (t < n.sp) {
                     if (op.flags & NODE_SHOWDOWN)
-                        store_f4(reinterpret_cast<float*>(sh.s) + 4 * t, sdv[t]);
+                        store_f4(reinterpret_cast<float*>(sh.x) + 4 * t, sdv[t]);
                     if (op.flags & NODE_FOLD)
-                        store_f4(reinterpret_cast<float*>(sh.tmp) + p.sh_folds + 4 * t, fdv[t]);
+                        store_f4(reinterpret_cast<float*>(sh.s) + 4 * t, fdv[t]);
                 }
             }
         }
@@ -845,7 +848,7 @@ FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
         if (4 * t < (own ? p.sp : p.so)) {
             const u64 row = at + t * op.na * (F32 ? 16 : 8);
             if (MODE == M_SOLVE) touch(op.regret + row);
-            if (MODE != M_SOLVE || own) touch(op.strat + row);
+            if (MODE != M_SOLVE || (own && p.gain != 0.f)) touch(op.strat + row);
         }
     }
 }
