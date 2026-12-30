@@ -70,7 +70,7 @@ pub struct GpuSolver {
     root_weights: [Vec<f32>; 2],
     chance: [f32; 3],
     vram_bytes: u64,
-    profile: std::cell::RefCell<Option<Profile>>,
+    profile: std::sync::Mutex<Option<Profile>>,
 }
 
 /// The node lists and sizes of a game, before anything is allocated.
@@ -415,7 +415,7 @@ impl GpuSolver {
     }
 
     fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
-        let mut profile = self.profile.borrow_mut();
+        let mut profile = self.profile.lock().unwrap_or_else(|e| e.into_inner());
         let Some(profile) = profile.as_mut() else {
             return self.device.launch(launch);
         };
@@ -436,9 +436,10 @@ impl GpuSolver {
         &mut self,
         current_iteration: u32,
     ) -> Result<Vec<(&'static str, usize, usize, f64)>, GpuError> {
-        *self.profile.get_mut() = Some(Profile::new());
+        self.profile = Some(Profile::new()).into();
         let result = self.step(current_iteration);
-        let profile = self.profile.get_mut().take().unwrap_or_default();
+        let profile = std::mem::take(&mut self.profile).into_inner();
+        let profile = profile.ok().flatten().unwrap_or_default();
         result?;
         Ok(profile
             .into_iter()
