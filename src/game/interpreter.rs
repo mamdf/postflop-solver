@@ -1068,7 +1068,7 @@ impl PostFlopGame {
 
         node.is_locked = true;
         let index = self.node_index(&node);
-        self.locking_strategy.insert(index, locking);
+        self.keep_lock(index, locking);
     }
 
     /// Locks the strategy of the decision node reached by `history` from the root, without moving
@@ -1096,11 +1096,13 @@ impl PostFlopGame {
         }
 
         let index = self.decision_node_index(history).expect("Invalid history");
-        let mut node = self.node_arena[index].lock();
-        let num_hands = self.num_private_hands(node.player());
-        normalize_locking(&mut strategy, node.num_actions(), num_hands);
-        node.is_locked = true;
-        self.locking_strategy.insert(index, strategy);
+        {
+            let mut node = self.node_arena[index].lock();
+            let num_hands = self.num_private_hands(node.player());
+            normalize_locking(&mut strategy, node.num_actions(), num_hands);
+            node.is_locked = true;
+        }
+        self.keep_lock(index, strategy);
     }
 
     /// Enables or disables every lock on `player`'s nodes. A disabled lock is kept but not
@@ -1131,6 +1133,7 @@ impl PostFlopGame {
             self.node_arena[index].lock().is_locked = false;
         }
         self.locking_strategy.clear();
+        self.count_memory();
     }
 
     /// Locks root-street decision nodes for evaluation, on a solved game too: each `(history,
@@ -1198,7 +1201,7 @@ impl PostFlopGame {
         }
         for (index, strategy) in checked {
             self.node_arena[index].lock().is_locked = true;
-            self.locking_strategy.insert(index, strategy);
+            self.keep_lock(index, strategy);
         }
         Ok(())
     }
@@ -1212,6 +1215,7 @@ impl PostFlopGame {
             self.node_arena[index].lock().is_locked = false;
         }
         self.locking_strategy.clear();
+        self.count_memory();
     }
 
     /// Whether the game merges any turn or river card into an isomorphic representative.
@@ -1277,7 +1281,7 @@ impl PostFlopGame {
         let mut node = self.node();
         node.is_locked = false;
         let index = self.node_index(&node);
-        self.locking_strategy.remove(&index);
+        self.drop_lock(index);
     }
 
     /// Returns the locking strategy of the current node.

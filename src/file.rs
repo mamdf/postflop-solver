@@ -12,7 +12,7 @@
 use crate::bunching::*;
 use crate::game::*;
 use crate::interface::*;
-use bincode::{Decode, Encode};
+use bincode::{error::DecodeError, Decode, Encode};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -149,8 +149,11 @@ fn decode_from_std_read<D: Decode<()>, R: Read>(
     reader: &mut R,
     err_msg: &str,
 ) -> Result<D, String> {
-    bincode::decode_from_std_read(reader, bincode::config::standard())
-        .map_err(|e| format!("{}: {}", err_msg, e))
+    bincode::decode_from_std_read(reader, bincode::config::standard()).map_err(|e| match e {
+        // As it is, so that every load that does not fit gives the same kind of error.
+        DecodeError::OtherString(e) if e.starts_with(crate::memory::NOT_ENOUGH) => e,
+        e => format!("{}: {}", err_msg, e),
+    })
 }
 
 /// Loads data from a standard reader.

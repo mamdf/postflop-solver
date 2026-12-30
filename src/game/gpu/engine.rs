@@ -2,11 +2,13 @@
 
 use super::abi::*;
 use super::device::*;
+use super::locks::{MergedSuits, MERGED_SUITS_TOLERANCE};
 use super::plan::*;
 use super::river::{groups_fit, programs, Place, Program};
 use super::tables::StreetBoards;
 use super::*;
 use crate::interface::*;
+use crate::range::Range;
 use crate::solver::DiscountParams;
 use crate::utility::into_par_iter;
 
@@ -95,6 +97,7 @@ pub struct GpuSolver {
     vram_bytes: u64,
     shape: Shape,
     locks_fingerprint: u64,
+    merged: Option<MergedSuits>,
     profile: std::sync::Mutex<Option<Profile>>,
 }
 
@@ -102,7 +105,8 @@ pub struct GpuSolver {
 #[derive(PartialEq)]
 struct Shape {
     board: [Card; 5],
-    hands: [Vec<(Card, Card)>; 2],
+    /// With the board, they also decide the suits that the game merges.
+    ranges: [Range; 2],
     num_nodes: [u64; 3],
     num_storage: [u64; 3],
     tree: String,
@@ -114,7 +118,7 @@ impl Shape {
         let lines = (&game.added_lines, &game.removed_lines);
         Self {
             board: [a, b, c, cards.turn, cards.river],
-            hands: game.private_cards.clone(),
+            ranges: cards.range,
             num_nodes: game.num_nodes,
             num_storage: [
                 game.num_storage,
@@ -173,6 +177,8 @@ struct Layout {
     equity: [usize; 2],
     /// Shared memory of a river block, for each traverser.
     shared: [SharedLayout; 2],
+    /// The suits that every strategy treats the same.
+    merged: Option<MergedSuits>,
     compressed: bool,
     bytes: u64,
 }
@@ -233,10 +239,13 @@ impl Layout {
             }
         }
 
+        let merged = MergedSuits::of(game);
+        let asymmetry = merged.as_ref().map_or(0.0, |merged| merged.asymmetry(game));
+
         // Equity tables, if somebody can be all-in before the river.
         let mut equity = [0; 2];
         if river > 0 && !passes[0][river].runs.is_empty() {
-            if !locks::keep_merged_suits(game) {
+            if asymmetry > MERGED_SUITS_TOLERANCE {
                 return Err(GpuError::Unsupported(
                     "locks that are not the same for the suits that the game merges".into(),
                 ));
@@ -272,6 +281,7 @@ impl Layout {
             river_parts,
             equity,
             shared,
+            merged: merged.filter(|_| asymmetry == 0.0),
             compressed,
             bytes,
         })
@@ -316,6 +326,7 @@ impl GpuSolver {
             river_parts,
             equity,
             shared,
+            merged,
             compressed,
             bytes,
         } = layout;
@@ -439,6 +450,7 @@ impl GpuSolver {
             vram_bytes: bytes,
             shape: Shape::of(game),
             locks_fingerprint: locks::fingerprint(game),
+            merged,
             profile: Default::default(),
             device,
         };
@@ -890,7 +902,8 @@ impl GpuSolver {
     /// Copies the strategies to `game`, which must be the game that the solver was built from.
     /// [`finalize`](crate::finalize) then computes the expected values as after a CPU solve.
     ///
-    /// Fails if the locks changed since then: they need a new solver.
+    /// Fails if the locks changed since then: they need a new solver. If the GPU fails, the game is
+    /// left without iterations.
     ///
     /// The regrets are only needed to go on solving on the CPU.
     pub fn write_back(
@@ -904,35 +917,51 @@ impl GpuSolver {
                 "the locks of the game changed since the solver was built".into(),
             ));
         }
+        let copied = self.copy_to(game, include_regrets);
+        if copied.is_err() {
+            game.forget_iterations();
+        }
+        copied
+    }
+
+    fn copy_to(&self, game: &PostFlopGame, include_regrets: bool) -> Result<(), GpuError> {
         for street in &self.streets {
             for node in &street.nodes {
                 let Kind::Action { player, children } = &node.kind else {
                     continue;
                 };
                 let row = self.rows(street, node, *player, children.len());
+                let same = |node: &PostFlopNode| {
+                    let merged = self.merged.as_ref();
+                    merged.map_or(&[][..], |merged| merged.representatives(node))
+                };
                 if self.compressed {
                     let scale = self.strat_total[*player] as f32;
                     row.copy(&self.strat, |board, values| {
                         let mut node = game.node_arena[node.arena[board] as usize].lock();
-                        put(node.strategy_compressed_mut(), values);
+                        let same = same(&node);
+                        put(node.strategy_compressed_mut(), values, same);
                         node.set_strategy_scale(scale);
                     })?;
                     if include_regrets {
                         row.copy_regrets(|board, values, scale| {
                             let mut node = game.node_arena[node.arena[board] as usize].lock();
-                            put(node.regrets_compressed_mut(), values);
+                            let same = same(&node);
+                            put(node.regrets_compressed_mut(), values, same);
                             node.set_regret_scale(scale);
                         })?;
                     }
                 } else {
                     row.copy(&self.strat, |board, values| {
                         let mut node = game.node_arena[node.arena[board] as usize].lock();
-                        put(node.strategy_mut(), values);
+                        let same = same(&node);
+                        put(node.strategy_mut(), values, same);
                     })?;
                     if include_regrets {
                         row.copy(&self.regret, |board, values| {
                             let mut node = game.node_arena[node.arena[board] as usize].lock();
-                            put(node.regrets_mut(), values);
+                            let same = same(&node);
+                            put(node.regrets_mut(), values, same);
                         })?;
                     }
                 }
@@ -955,11 +984,20 @@ fn into_par_chunks<T>(data: &mut [T], size: usize) -> impl Iterator<Item = (usiz
     data.chunks_mut(size).enumerate()
 }
 
-/// Writes `(hand index, value)` pairs over a zeroed row.
-fn put<T: Copy + Default>(dst: &mut [T], src: &[(u32, T)]) {
+/// Writes `(hand index, value)` pairs over a zeroed row. Each hand then gets the values of the one
+/// that `same` gives for it: hands that differ in merged suits play the same, and the CPU stores
+/// exactly the same for them, but the rounding of the GPU does not.
+fn put<T: Copy + Default>(dst: &mut [T], src: &[(u32, T)], same: &[u32]) {
     dst.fill(T::default());
     for &(i, x) in src {
         dst[i as usize] = x;
+    }
+    if !same.is_empty() {
+        for row in dst.chunks_exact_mut(same.len()) {
+            for (hand, &other) in same.iter().enumerate() {
+                row[hand] = row[other as usize];
+            }
+        }
     }
 }
 

@@ -236,8 +236,8 @@ impl PostFlopGame {
         }
 
         self.reset_bunching_effect();
-        // The tables double when they are full: at the worst moment they take 2.5 times as much.
-        let bytes = 3 * self.memory_usage_bunching();
+        // The tables of a player are built apart, with some overhead, before they join the rest.
+        let bytes = self.memory_usage_bunching() / 5 * 8;
         self.held_memory.grow("the bunching effect", bytes)?;
         let result = self.set_bunching_effect_internal(bunching_data);
         self.count_memory();
@@ -738,10 +738,39 @@ impl PostFlopGame {
 
     /// Counts the memory of the game for the limit of the process.
     pub(super) fn count_memory(&mut self) {
+        let locks = self.locking_strategy.values().map(vec_memory_usage);
         let bytes = self.storage_bytes()
             + vec_memory_usage(&self.node_arena)
-            + vec_memory_usage(&self.bunching_arena);
+            + vec_memory_usage(&self.bunching_arena)
+            + locks.sum::<u64>();
         self.held_memory.set(bytes);
+    }
+
+    /// Stores the lock of a node, and counts its memory.
+    pub(super) fn keep_lock(&mut self, index: usize, strategy: Vec<f32>) {
+        self.drop_lock(index);
+        let bytes = self.held_memory.bytes() + vec_memory_usage(&strategy);
+        self.held_memory.set(bytes);
+        self.locking_strategy.insert(index, strategy);
+    }
+
+    pub(super) fn drop_lock(&mut self, index: usize) {
+        if let Some(strategy) = self.locking_strategy.remove(&index) {
+            let bytes = self.held_memory.bytes() - vec_memory_usage(&strategy);
+            self.held_memory.set(bytes);
+        }
+    }
+
+    /// Leaves the strategies and the regrets as they are before the first iteration.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn forget_iterations(&mut self) {
+        self.storage1.fill(0);
+        self.storage2.fill(0);
+        for node in &self.node_arena {
+            let mut node = node.lock();
+            node.set_strategy_scale(0.0);
+            node.set_regret_scale(0.0);
+        }
     }
 
     /// Checks the card configuration.
@@ -924,6 +953,7 @@ impl PostFlopGame {
         }
 
         self.node_arena = Vec::new();
+        self.locking_strategy = Default::default();
         self.clear_storage();
         self.count_memory();
         self.held_memory.grow(
@@ -1404,7 +1434,9 @@ impl PostFlopGame {
     /// Sets the bunching effect.
     fn set_bunching_effect_internal(&mut self, bunching_data: &BunchingData) -> Result<(), String> {
         self.bunching_num_dead_cards = bunching_data.fold_ranges().len() * 2;
-        let mut arena = vec![0.0]; // store dummy element
+        // With its final size: it would take up to twice as much if it grew.
+        let mut arena = Vec::with_capacity(self.memory_usage_bunching() as usize / 4);
+        arena.push(0.0); // store dummy element
 
         // hand strength
         self.bunching_strength = self

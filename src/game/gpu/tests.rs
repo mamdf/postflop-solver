@@ -500,6 +500,72 @@ fn locks_by_suit() {
     check_games(games, &config());
 }
 
+/// Locks every node of `player` in `to`, down to boards of `cards` cards, to its strategy in `from`.
+fn lock_to(
+    [from, to]: [&mut PostFlopGame; 2],
+    player: usize,
+    cards: usize,
+    history: &mut Vec<usize>,
+) {
+    from.apply_history(history);
+    if from.is_terminal_node() || from.current_board().len() > cards {
+        return;
+    }
+    if !from.is_chance_node() && from.current_player() == player {
+        to.lock_strategy_at(history, from.strategy());
+    }
+    for action in next_steps(from) {
+        history.push(action);
+        lock_to([from, to], player, cards, history);
+        history.pop();
+    }
+}
+
+#[test]
+fn locks_from_a_solve() {
+    for (spot, cards) in [
+        (Spot { ..FLOP }, 4),
+        (
+            Spot {
+                board: "QhJh2h",
+                ..FLOP
+            },
+            4,
+        ),
+        (
+            Spot {
+                board: "QhJd2h7d",
+                ..SPOT
+            },
+            5,
+        ),
+    ] {
+        let spot = Spot {
+            turn_bets: "a",
+            ..spot
+        };
+        let solved = [false, true].map(|gpu| {
+            let mut game = game(&spot);
+            game.allocate_memory(true);
+            if gpu {
+                solve_with_result_gpu(&mut game, 10, 0.0, false, &config()).unwrap();
+            } else {
+                solve_with_result(&mut game, 10, 0.0, false);
+            }
+            game
+        });
+        for (player, mut from) in solved.into_iter().enumerate() {
+            let mut to = game(&spot);
+            to.allocate_memory(true);
+            lock_to([&mut from, &mut to], player, cards, &mut Vec::new());
+            assert!(to.locking_strategy.len() > 1);
+            let merged = locks::MergedSuits::of(&to).unwrap();
+            assert_eq!(merged.asymmetry(&to), 0.0, "{}", spot.board);
+            GpuSolver::new(&to, &config()).unwrap();
+        }
+    }
+}
+
 #[test]
 fn counts_its_memory() {
     let count = |board, locked: bool| {
@@ -523,22 +589,23 @@ fn counts_its_memory() {
     }
 }
 
+/// What can follow in the history of the current node.
+fn next_steps(game: &PostFlopGame) -> Vec<usize> {
+    let actions = game.available_actions().into_iter().enumerate();
+    let step = |(i, action)| match action {
+        Action::Chance(card) => card as usize,
+        _ => i,
+    };
+    actions.map(step).collect()
+}
+
 fn lock_every_node(game: &mut PostFlopGame, history: &mut Vec<usize>) {
     game.apply_history(history);
     if game.is_terminal_node() {
         return;
     }
-    let mut next: Vec<usize> = (0..game.available_actions().len()).collect();
-    if game.is_chance_node() {
-        let cards = game.available_actions();
-        next = cards
-            .iter()
-            .map(|action| match action {
-                Action::Chance(card) => *card as usize,
-                _ => unreachable!(),
-            })
-            .collect();
-    } else {
+    let next = next_steps(game);
+    if !game.is_chance_node() {
         let hands = game.private_cards(game.current_player()).len();
         game.lock_current_strategy(&vec![1.0; hands * next.len()]);
     }
@@ -584,10 +651,50 @@ fn refuses_another_game() {
     }
     solver.load_state(&build(&spot)).unwrap();
     solver.write_back(&mut first, true).unwrap();
+    // Other suits are merged, with the same hands and as many nodes.
+    let [one, other] = ["Ks9s:0.5,Kc9c,Kd9d,Kh9h", "Kc9c:0.5,Ks9s,Kd9d,Kh9h"].map(|range| {
+        build(&Spot {
+            board: "QhJh2h",
+            ranges: [range, FLOP.ranges[1]],
+            ..FLOP
+        })
+    });
+    assert_eq!(one.num_nodes, other.num_nodes);
+    let result = GpuSolver::new(&one, &config()).unwrap().load_state(&other);
+    assert!(matches!(result, Err(GpuError::Unsupported(_))));
     // The solver does not have the locks of later.
     lock_by_suit(&mut first, &[], 0);
     let result = solver.write_back(&mut first, true);
     assert!(matches!(result, Err(GpuError::Unsupported(_))));
+}
+
+#[test]
+fn a_failed_copy_leaves_no_iterations() {
+    let spot = Spot {
+        board: "QhJd2h7c",
+        ..SPOT
+    };
+    for compressed in [false, true] {
+        let mut game = game(&spot);
+        game.allocate_memory(compressed);
+        let uniform = compute_exploitability(&game);
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        for t in 0..10 {
+            solver.step(t).unwrap();
+        }
+        let exploitability = solver.exploitability().unwrap();
+        for downloads in [0, 1, 7] {
+            device::DOWNLOADS.set(downloads);
+            let result = solver.write_back(&mut game, true);
+            device::DOWNLOADS.set(usize::MAX);
+            assert!(matches!(result, Err(GpuError::Device(_))));
+            assert_eq!(compute_exploitability(&game), uniform);
+        }
+        solver.write_back(&mut game, true).unwrap();
+        let stored = compute_exploitability(&game);
+        assert!((stored - uniform).abs() > 1.0, "{stored} {uniform}");
+        close(stored, exploitability, 1e-3, "stored exploitability");
+    }
 }
 
 #[test]

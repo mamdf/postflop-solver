@@ -82,7 +82,11 @@ pub(super) struct Launch<'a> {
 }
 
 #[cfg(test)]
-thread_local!(static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+thread_local! {
+    static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Downloads of this thread that work before the device fails.
+    pub static DOWNLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
 
 /// Device memory that this thread has allocated since it began.
 #[cfg(all(test, feature = "gpu-host"))]
@@ -190,6 +194,11 @@ impl Device {
         let (at, bytes) = range::<T>(buffer, offset, data.len());
         if bytes == 0 {
             return Ok(());
+        }
+        #[cfg(test)]
+        match DOWNLOADS.get() {
+            0 => return Err(GpuError::Device("a failure of the test".into())),
+            left => DOWNLOADS.set(left - 1),
         }
         match self {
             Device::Cuda(cuda) => cuda.download(data.as_mut_ptr() as *mut c_void, at, bytes),

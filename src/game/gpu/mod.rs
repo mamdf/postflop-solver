@@ -140,7 +140,8 @@ fn check_supported(game: &PostFlopGame) -> Result<(), GpuError> {
 
 /// [`solve_with_result`](crate::solve_with_result) on the GPU.
 ///
-/// On an error the game is left as it was, ready for the CPU solver.
+/// On an error the game is left as it was, or without iterations if the last copy is what fails:
+/// ready for the CPU solver.
 pub fn solve_with_result_gpu(
     game: &mut PostFlopGame,
     max_num_iterations: u32,

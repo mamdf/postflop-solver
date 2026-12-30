@@ -13,7 +13,8 @@ const AUTOMATIC: u64 = u64::MAX;
 const GIB: u64 = 1 << 30;
 
 static LIMIT: AtomicU64 = AtomicU64::new(AUTOMATIC);
-/// Memory of the live games, and of those being built or loaded.
+/// Memory of the live games with their locks, of their action trees until the game is built, and of
+/// the games being built or loaded.
 static HELD: AtomicU64 = AtomicU64::new(0);
 /// Held while memory is compared with the limit and counted, so that two games that start together
 /// do not take the same memory.
@@ -36,8 +37,9 @@ pub fn set_memory_limit(limit: Option<u64>) {
 /// Memory, in bytes, that a new game may take now. [`PostFlopGame`](crate::PostFlopGame) refuses to
 /// build a tree or to allocate a game above it.
 ///
-/// Without a limit of [`set_memory_limit`] it is [`available_memory`], or a small part of the
-/// reserve when less than that is left: a river game cannot harm the system.
+/// Without a limit of [`set_memory_limit`] it is [`available_memory`], or up to a sixteenth of the
+/// reserve when less than that is left: a river game cannot harm the system. All of them together
+/// leave half of the reserve.
 pub fn memory_limit() -> u64 {
     match LIMIT.load(Relaxed) {
         AUTOMATIC => system_memory().map_or(u64::MAX, |system| system.limit()),
@@ -68,7 +70,7 @@ impl SystemMemory {
     }
 
     fn limit(&self) -> u64 {
-        let small = (self.reserve / 16).min(self.free / 4);
+        let small = (self.reserve / 16).min(self.free.saturating_sub(self.reserve / 2));
         self.available().max(small)
     }
 }
@@ -101,12 +103,40 @@ fn check_against(limit: u64, what: &str, bytes: u64) -> Result<(), String> {
     if bytes <= limit {
         return Ok(());
     }
-    let mib = |bytes: u64| bytes as f64 / (1 << 20) as f64;
     Err(format!(
-        "Not enough memory: {what} needs {:.1} MiB and the limit is {:.1} MiB",
+        "{NOT_ENOUGH}: {what} needs {:.1} MiB and the limit is {:.1} MiB",
         mib(bytes),
         mib(limit)
     ))
+}
+
+/// How every error of this module begins.
+pub(crate) const NOT_ENOUGH: &str = "Not enough memory";
+
+pub(crate) fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1 << 20) as f64
+}
+
+/// What is left of the limit for many small allocations that a [`Held`] counts: it does not look at
+/// the limit for each one.
+#[derive(Default)]
+pub(crate) struct Room(u64);
+
+impl Room {
+    const STEP: u64 = 16 << 20;
+
+    /// Whether `bytes` more fit.
+    pub fn take(&mut self, bytes: u64) -> bool {
+        if bytes > self.0 {
+            let limit = memory_limit();
+            if bytes > limit {
+                return false;
+            }
+            self.0 = limit.min(Self::STEP.max(bytes));
+        }
+        self.0 -= bytes;
+        true
+    }
 }
 
 /// Runs `load`, which reads data that takes `bytes`, if they fit in the limit and in `max`. They
@@ -135,7 +165,7 @@ pub(crate) fn loading<T>(
     load()
 }
 
-/// The memory of a game, counted until it is dropped.
+/// The memory of a game or of an action tree, counted until it is dropped.
 #[derive(Default)]
 pub(crate) struct Held(u64);
 
@@ -155,9 +185,17 @@ impl Held {
         Ok(())
     }
 
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+
     pub fn set(&mut self, bytes: u64) {
-        HELD.fetch_add(bytes, Relaxed);
-        HELD.fetch_sub(self.0, Relaxed);
+        // In one step: another thread must not see the old bytes and the new ones together.
+        if bytes >= self.0 {
+            HELD.fetch_add(bytes - self.0, Relaxed);
+        } else {
+            HELD.fetch_sub(self.0 - bytes, Relaxed);
+        }
         self.0 = bytes;
     }
 }
@@ -252,7 +290,9 @@ mod tests {
         let limit = |free| SystemMemory { free, reserve: GIB }.limit();
         assert_eq!(limit(4 * GIB), 3 * GIB);
         assert_eq!(limit(GIB), GIB / 16);
-        assert_eq!(limit(GIB / 8), GIB / 32);
+        // However many there are, half of it stays.
+        assert_eq!(limit(GIB / 2 + 1000), 1000);
+        assert_eq!(limit(GIB / 2), 0);
         assert_eq!(limit(0), 0);
     }
 

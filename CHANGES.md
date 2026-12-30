@@ -3,7 +3,7 @@
 ## 2026-12-30
 
 - `PostFlopGame`: a game that does not fit in `memory_limit()` is refused. `with_config` and the methods that set a tournament ICM give an error, and `allocate_memory` panics; the new `try_allocate_memory` gives an error. By default the limit is the memory that the system has available; `set_memory_limit` changes it.
-- `ActionTree::new`, `add_line`, `set_bunching_effect` and `evaluate_source` give an error too when they would go over it.
+- `ActionTree::new`, `add_line`, `set_bunching_effect` and `evaluate_source` give an error too when they would go over it. The locks of a game count as its memory.
 - Loading a saved game: the limit is `memory_limit()`, or `max_memory_usage` when it is lower, and the error text changed.
 
 ## 2026-06-02

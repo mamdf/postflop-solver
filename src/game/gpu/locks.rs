@@ -13,78 +13,156 @@ use std::num::Wrapping;
 use rayon::prelude::*;
 
 /// Two hands that a swap of merged suits turns into each other may differ by this much in the
-/// frequency of a locked action. That is a rounding error for the values of the all-ins, and the
-/// strategies that a solve gives to such hands are not exactly the same.
-const MERGED_SUITS_TOLERANCE: f32 = 1e-3;
+/// frequency of a locked action: with the tables of the all-ins that is still a rounding error.
+pub(super) const MERGED_SUITS_TOLERANCE: f32 = 1e-3;
 
-/// Whether the locks play the same way with the suits that the game merges.
+/// The suits that a game merges when it deals only one of several equivalent cards.
 ///
 /// The CPU solver copies the values of a merged card from the card that stands for it, with the
 /// hands of one player swapped. The tables of the all-ins before the river swap the hands of both,
 /// which is only the same when the strategies are symmetric.
-pub(super) fn keep_merged_suits(game: &PostFlopGame) -> bool {
-    if game.locking_strategy.is_empty() || !game.merges_isomorphic_cards() {
-        return true;
+pub(super) struct MergedSuits {
+    swaps: Vec<Swap>,
+    /// Turn and river that the game begins with.
+    root: [Card; 2],
+    /// For each set of suits dealt after the root (a bit each) and each player, the first of the
+    /// hands that play the same as each hand.
+    first: Vec<[Vec<u32>; 2]>,
+}
+
+struct Swap {
+    suits: [Card; 2],
+    /// Position of each hand of each player after swapping the suits.
+    hands: [Vec<Option<u32>>; 2],
+}
+
+impl Swap {
+    /// The swap has to leave the cards dealt after the root as they are.
+    fn applies(&self, dealt_suits: usize) -> bool {
+        self.suits.iter().all(|suit| dealt_suits >> suit & 1 == 0)
     }
-    let config = &game.card_config;
-    let root = config.flop.iter().chain([&config.turn, &config.river]);
-    let mut ranks = [0u32; 4];
-    for &card in root.filter(|&&card| card != NOT_DEALT) {
-        ranks[card as usize & 3] |= 1 << (card >> 2);
-    }
-    let pairs = (0..4u8).flat_map(|b| (0..b).map(move |a| (a, b)));
-    let merged = pairs.filter(|&(a, b)| {
-        ranks[a as usize] == ranks[b as usize]
-            && config.range.iter().all(|r| r.is_suit_isomorphic(a, b))
-    });
-    // The position of each hand of each player after swapping the suits.
-    let swaps: Vec<_> = merged
-        .map(|(a, b)| {
-            let swap = |card: Card| match card & 3 {
-                suit if suit == a => card - a + b,
-                suit if suit == b => card - b + a,
-                _ => card,
-            };
-            let hands = [0, 1].map(|player| {
-                let cards = &game.private_cards[player];
-                let position: HashMap<_, _> = cards.iter().zip(0usize..).collect();
-                let swapped = cards.iter().map(|&(x, y)| {
-                    let (x, y) = (swap(x), swap(y));
-                    position.get(&(x.min(y), x.max(y))).copied()
+}
+
+impl MergedSuits {
+    pub fn of(game: &PostFlopGame) -> Option<Self> {
+        if !game.merges_isomorphic_cards() {
+            return None;
+        }
+        let config = &game.card_config;
+        let root = [config.turn, config.river];
+        let mut ranks = [0u32; 4];
+        for &card in config.flop.iter().chain(&root) {
+            if card != NOT_DEALT {
+                ranks[card as usize & 3] |= 1 << (card >> 2);
+            }
+        }
+        let pairs = (0..4u8).flat_map(|b| (0..b).map(move |a| (a, b)));
+        let merged = pairs.filter(|&(a, b)| {
+            ranks[a as usize] == ranks[b as usize]
+                && config.range.iter().all(|r| r.is_suit_isomorphic(a, b))
+        });
+        let swaps: Vec<_> = merged
+            .map(|(a, b)| {
+                let swap = |card: Card| match card & 3 {
+                    suit if suit == a => card - a + b,
+                    suit if suit == b => card - b + a,
+                    _ => card,
+                };
+                let hands = [0, 1].map(|player| {
+                    let cards = &game.private_cards[player];
+                    let position: HashMap<_, _> = cards.iter().zip(0u32..).collect();
+                    let swapped = cards.iter().map(|&(x, y)| {
+                        let (x, y) = (swap(x), swap(y));
+                        position.get(&(x.min(y), x.max(y))).copied()
+                    });
+                    swapped.collect()
                 });
-                swapped.collect::<Vec<_>>()
-            });
-            (a, b, hands)
-        })
-        .collect();
-    let locks: Vec<_> = game.locking_strategy.iter().collect();
-    into_par_iter(0..locks.len()).all(|i| {
-        let (&index, lock) = locks[i];
-        let node = game.node_arena[index].lock();
-        // Cards dealt after the root. The swap has to leave the board of the node as it is.
-        let dealt = [(node.turn, config.turn), (node.river, config.river)]
-            .map(|(card, root)| (card != root).then_some(card));
-        let on_board = |suit| dealt.iter().flatten().any(|&card| card & 3 == suit);
-        let cards = &game.private_cards[node.player()];
-        let blocked = |h: usize| {
-            let (x, y) = cards[h];
-            dealt.iter().flatten().any(|&card| card == x || card == y)
-        };
-        !node.is_locked
-            || swaps.iter().all(|(a, b, hands)| {
-                let swapped = hands[node.player()].iter().enumerate();
-                on_board(*a)
-                    || on_board(*b)
-                    || swapped
-                        .filter(|&(h, _)| !blocked(h))
-                        .all(|(h, &other)| match other {
-                            Some(other) => lock.chunks_exact(cards.len()).all(|action| {
-                                (action[h] - action[other]).abs() <= MERGED_SUITS_TOLERANCE
-                            }),
-                            None => false,
-                        })
+                Swap {
+                    suits: [a, b],
+                    hands,
+                }
             })
-    })
+            .collect();
+        let first = (0..1 << 4).map(|dealt_suits| {
+            [0, 1].map(|player| {
+                let mut first: Vec<u32> = (0..game.private_cards[player].len() as u32).collect();
+                // Three suits need several rounds.
+                loop {
+                    let before = first.clone();
+                    for swap in swaps.iter().filter(|swap| swap.applies(dealt_suits)) {
+                        for (hand, &other) in swap.hands[player].iter().enumerate() {
+                            if let Some(other) = other {
+                                first[hand] = first[hand].min(first[other as usize]);
+                            }
+                        }
+                    }
+                    if first == before {
+                        break first;
+                    }
+                }
+            })
+        });
+        Some(Self {
+            first: first.collect(),
+            swaps,
+            root,
+        })
+    }
+
+    /// Cards dealt after the root on the way to a node.
+    fn dealt(&self, node: &PostFlopNode) -> [Option<Card>; 2] {
+        let [turn, river] = self.root;
+        [(node.turn, turn), (node.river, river)].map(|(card, root)| (card != root).then_some(card))
+    }
+
+    fn dealt_suits(&self, node: &PostFlopNode) -> usize {
+        let dealt = self.dealt(node);
+        dealt
+            .iter()
+            .flatten()
+            .fold(0, |suits, card| suits | 1 << (card & 3))
+    }
+
+    /// For each hand of the player of `node`, the first of the hands that play the same there.
+    pub fn representatives(&self, node: &PostFlopNode) -> &[u32] {
+        &self.first[self.dealt_suits(node)][node.player()]
+    }
+
+    /// The largest difference that the locks make between hands that should play the same.
+    pub fn asymmetry(&self, game: &PostFlopGame) -> f32 {
+        let locks: Vec<_> = game.locking_strategy.iter().collect();
+        let of_lock = |i: usize| {
+            let (&index, lock) = locks[i];
+            let node = game.node_arena[index].lock();
+            if !node.is_locked {
+                return 0.0;
+            }
+            let (dealt, suits) = (self.dealt(&node), self.dealt_suits(&node));
+            let cards = &game.private_cards[node.player()];
+            let blocked = |hand: usize| {
+                let (x, y) = cards[hand];
+                dealt.iter().flatten().any(|&card| card == x || card == y)
+            };
+            let mut worst = 0f32;
+            for swap in self.swaps.iter().filter(|swap| swap.applies(suits)) {
+                let swapped = swap.hands[node.player()].iter().enumerate();
+                for (hand, &other) in swapped.filter(|&(hand, _)| !blocked(hand)) {
+                    let Some(other) = other else {
+                        return f32::INFINITY;
+                    };
+                    for action in lock.chunks_exact(cards.len()) {
+                        worst = worst.max((action[hand] - action[other as usize]).abs());
+                    }
+                }
+            }
+            worst
+        };
+        let worst = into_par_iter(0..locks.len()).map(of_lock);
+        #[cfg(feature = "rayon")]
+        return worst.reduce(|| 0.0, f32::max);
+        #[cfg(not(feature = "rayon"))]
+        return worst.fold(0.0, f32::max);
+    }
 }
 
 /// A number that changes with the locks.
