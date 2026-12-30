@@ -460,6 +460,27 @@ fn tells_what_the_strategy_really_loses() {
     let solved = solve_with_result_gpu(&mut game, 1000, 0.0, false, &config()).unwrap();
     let real = real_exploitability(&mut game, 9e-4);
     close(real, solved.exploitability, 2e-4, "exploitability");
+
+    // It goes on from a game whose merged hands do not play the same, between two iterations that
+    // even them out.
+    for compressed in [false, true] {
+        let mut game = game_with_merged_suits("QhJh2c2h");
+        game.allocate_memory(compressed);
+        lock_root(&mut game, 0.3);
+        (0..20).for_each(|t| crate::solver::solve_step(&game, t));
+        game.unlock_current_strategy();
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        solver.load_state(&game).unwrap();
+        (20..24).for_each(|t| solver.step(t).unwrap());
+        let told = solver.exploitability().unwrap();
+        solver.write_back(&mut game, false).unwrap();
+        close(
+            compute_exploitability(&game),
+            told,
+            1e-3,
+            "after load_state",
+        );
+    }
 }
 
 #[test]

@@ -2136,6 +2136,65 @@ fn almost_equal_locks_of_merged_suits() {
 }
 
 #[test]
+fn almost_equal_locks_of_three_merged_suits() {
+    let mut game = game_with_merged_suits("QhJh2h9h");
+    game.allocate_memory(false);
+    let hands = game.num_private_hands(0);
+    let kings = ["AcKc", "AdKd", "AsKs"].map(|name| {
+        let cards = game.private_cards(0).iter();
+        let mut names = cards.map(|&hand| holes_to_strings(&[hand]).unwrap().remove(0));
+        names.position(|n| n == name).unwrap()
+    });
+    // The outcome depends on how far apart the locks are, whichever hand has each one.
+    for middle in 0..3 {
+        for (step, evened) in [(4e-4, true), (9e-4, false)] {
+            let even = [vec![0.5; 2 * hands], vec![0.0; hands]].concat();
+            let mut given = even.clone();
+            for (i, change) in [(middle + 1, step), (middle + 2, -step)] {
+                given[kings[i % 3]] += change;
+                given[hands + kings[i % 3]] -= change;
+            }
+            game.lock_current_strategy(&given);
+            let kept = game.current_locking_strategy().unwrap();
+            let expected = if evened { &even } else { &given };
+            let worst = expected.iter().zip(&kept).map(|(x, y)| (x - y).abs());
+            assert!(worst.fold(0.0, f32::max) < 1e-6, "{middle} {step}");
+        }
+    }
+    // Two neighbors with three decimals, whose difference can round to more than 0.001.
+    for thousandths in 1..998 {
+        let bets = [thousandths, thousandths + 1].map(|x| x as f32 / 1000.0);
+        let mut given = [vec![1.0 - bets[0]; hands], vec![bets[0]; hands]].concat();
+        given.resize(3 * hands, 0.0);
+        given[kings[1]] = 1.0 - bets[1];
+        given[hands + kings[1]] = bets[1];
+        game.lock_current_strategy(&given);
+        let kept = game.current_locking_strategy().unwrap();
+        assert_eq!(kept[kings[0]], kept[kings[1]], "{bets:?}");
+    }
+}
+
+/// A file of a version that kept the locks as they came.
+#[test]
+#[cfg(feature = "bincode")]
+fn almost_equal_locks_of_a_file() {
+    let mut game = game_with_merged_suits("QhJh2c2h");
+    game.allocate_memory(false);
+    let given = lock_root(&mut game, 9e-4);
+    let kept = game.current_locking_strategy().unwrap();
+    solve(&mut game, 2, 0.0, false);
+    game.locking_strategy.insert(0, given);
+    let mut file = Vec::new();
+    crate::save_data_into_std_write(&game, "", &mut file, None).unwrap();
+    let (mut loaded, _): (PostFlopGame, _) =
+        crate::load_data_from_std_read(&mut file.as_slice(), None).unwrap();
+    assert!(loaded.locking_strategy[&0] == kept);
+    let bytes = loaded.held_memory.bytes();
+    loaded.count_memory();
+    assert_eq!(loaded.held_memory.bytes(), bytes);
+}
+
+#[test]
 fn isomorphism_off_cannot_be_saved() {
     let mut game = ak_suited_game(false);
     solve(&mut game, 10, 0.0, false);

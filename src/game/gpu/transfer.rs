@@ -149,6 +149,8 @@ impl GpuSolver {
 
     /// Continues from the regrets and strategies of `game`, such as those of a solve that
     /// [`write_back`](Self::write_back) stored with its regrets.
+    ///
+    /// Hands that differ only in suits that the game merges get the mean of theirs, if they differ.
     pub fn load_state(&mut self, game: &PostFlopGame) -> Result<(), GpuError> {
         self.check_storage(game)?;
         let mut total = [0.0; 2];
@@ -189,7 +191,7 @@ impl GpuSolver {
                 self.load(game, &rows, &self.regret, |node| node.regrets().to_vec())?;
             }
         }
-        Ok(())
+        self.merge_hands(true)
     }
 
     /// Uploads what `f` gives for the rows of a node.

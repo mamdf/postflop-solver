@@ -134,7 +134,8 @@ with compression, on two machines:
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river
   (`remove_lines`), and, when somebody can be all-in before the river, locks that play the suits
   merged by isomorphism in different ways. They give an error and leave the game ready for the CPU.
-  But the CPU does not solve such locks well either, and it does not tell: build the game with
+- Neither the CPU nor the GPU solves such locks well, with all-ins or without, and they do not tell:
+  the strategies and the exploitability are wrong. For them, build the game with
   `with_config_isomorphism(.., false)`, which merges no suits and works on both.
 - Measure your GPU: `cargo run --release --features gpu --example gpu_bench`. Compare the results
   with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`.

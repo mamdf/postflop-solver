@@ -5,8 +5,9 @@ use crate::interface::GameNode;
 use std::collections::HashMap;
 
 /// Two hands that differ only in merged suits may differ by this much in the frequency of a locked
-/// action: it is taken for a rounding error of whoever computed the lock.
-const TOLERANCE: f32 = 1e-3;
+/// action: it is taken for a rounding error of whoever computed the lock. That is 0.001, for locks
+/// written with three decimals, and some room for the rounding of the frequencies themselves.
+const TOLERANCE: f32 = 1.1e-3;
 
 /// The suits that a game merges when it deals only one of several equivalent cards.
 ///
@@ -106,12 +107,17 @@ impl MergedSuits {
     /// The largest difference that `lock`, of the player of `node`, makes between hands that should
     /// play the same.
     pub fn asymmetry(&self, game: &PostFlopGame, node: &PostFlopNode, lock: &[f32]) -> f32 {
-        let hands = game.private_cards[node.player()].len();
-        let pairs = self.locked_pairs(game, node);
-        let rows = lock.chunks_exact(hands);
-        let differences = pairs.flat_map(|(hand, first)| {
-            let rows = rows.clone();
-            rows.map(move |row| (row[hand as usize] - row[first as usize]).abs())
+        let pairs: Vec<_> = self.locked_pairs(game, node).collect();
+        let rows = lock.chunks_exact(game.private_cards[node.player()].len());
+        let differences = rows.flat_map(|row| {
+            // More than two hands can play the same, and any two of them count.
+            let mut ends: Vec<_> = row.iter().map(|&x| (x, x)).collect();
+            for &(hand, first) in &pairs {
+                let (low, high) = &mut ends[first as usize];
+                *low = low.min(row[hand as usize]);
+                *high = high.max(row[hand as usize]);
+            }
+            ends.into_iter().map(|(low, high)| high - low)
         });
         differences.fold(0.0, f32::max)
     }
