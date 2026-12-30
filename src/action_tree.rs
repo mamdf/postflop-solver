@@ -1,5 +1,6 @@
 use crate::bet_size::*;
 use crate::card::*;
+use crate::game::PostFlopNode;
 use crate::mutex_like::*;
 
 #[cfg(feature = "bincode")]
@@ -195,6 +196,34 @@ struct BuildTreeInfo {
     prev_amount: i32,
 }
 
+/// Counts the nodes of a tree while it is built, to stop before it takes the memory of the machine.
+#[derive(Default)]
+struct NodeCount {
+    nodes: u64,
+    limit: Option<u64>,
+}
+
+impl NodeCount {
+    /// Bytes that a node takes here with its lists, and at least once in the arena of the game.
+    const BYTES: u64 = 96 + std::mem::size_of::<PostFlopNode>() as u64;
+
+    fn add(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes % (1 << 16) != 0 {
+            return Ok(());
+        }
+        let limit = *self.limit.get_or_insert_with(crate::memory_limit);
+        if self.nodes * Self::BYTES > limit {
+            return Err(format!(
+                "Not enough memory: the action tree has more than {} nodes and the limit is {:.1} MiB",
+                self.nodes - 1,
+                limit as f64 / (1 << 20) as f64
+            ));
+        }
+        Ok(())
+    }
+}
+
 type EjectedActionTree = (
     TreeConfig,
     Vec<Vec<Action>>,
@@ -203,7 +232,8 @@ type EjectedActionTree = (
 );
 
 impl ActionTree {
-    /// Creates a new [`ActionTree`] with the specified configuration.
+    /// Creates a new [`ActionTree`] with the specified configuration, or fails when its game could not
+    /// fit in [`memory_limit`](crate::memory_limit).
     #[inline]
     pub fn new(config: TreeConfig) -> Result<Self, String> {
         Self::check_config(&config)?;
@@ -211,7 +241,7 @@ impl ActionTree {
             config,
             ..Default::default()
         };
-        ret.build_tree();
+        ret.build_tree()?;
         Ok(ret)
     }
 
@@ -514,15 +544,22 @@ impl ActionTree {
 
     /// Builds the action tree.
     #[inline]
-    fn build_tree(&mut self) {
+    fn build_tree(&mut self) -> Result<(), String> {
         let mut root = self.root.lock();
         *root = ActionTreeNode::default();
         root.board_state = self.config.initial_state;
-        self.build_tree_recursive(&mut root, BuildTreeInfo::new(self.config.effective_stack));
+        let info = BuildTreeInfo::new(self.config.effective_stack);
+        self.build_tree_recursive(&mut root, info, &mut NodeCount::default())
     }
 
     /// Recursively builds the action tree.
-    fn build_tree_recursive(&self, node: &mut ActionTreeNode, info: BuildTreeInfo) {
+    fn build_tree_recursive(
+        &self,
+        node: &mut ActionTreeNode,
+        info: BuildTreeInfo,
+        count: &mut NodeCount,
+    ) -> Result<(), String> {
+        count.add()?;
         if node.is_terminal() {
             // do nothing
         } else if node.is_chance() {
@@ -549,16 +586,19 @@ impl ActionTree {
             self.build_tree_recursive(
                 &mut node.children[0].lock(),
                 info.create_next(0, Action::Chance(0)),
-            );
+                count,
+            )?;
         } else {
             self.push_actions(node, &info);
             for (action, child) in node.actions.iter().zip(node.children.iter()) {
                 self.build_tree_recursive(
                     &mut child.lock(),
                     info.create_next(node.player, *action),
-                );
+                    count,
+                )?;
             }
         }
+        Ok(())
     }
 
     /// Pushes all possible actions to the given node.
@@ -941,10 +981,16 @@ impl ActionTree {
         node.actions.shrink_to_fit();
         node.children.shrink_to_fit();
 
-        self.build_tree_recursive(
+        let built = self.build_tree_recursive(
             &mut node.children[index].lock(),
             info.create_next(player, action),
+            &mut NodeCount::default(),
         );
+        if let Err(error) = built {
+            node.actions.remove(index);
+            node.children.remove(index);
+            return Err(error);
+        }
 
         Ok(is_replaced)
     }

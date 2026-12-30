@@ -94,7 +94,7 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
   It significantly reduces the number of calls of the default allocator, so it is recommended to use this feature when the default allocator is not so efficient.
   Note that this feature assumes that, at most, only one instance of `PostFlopGame` is available when solving in a program.
   Disabled by default.
-- `gpu`: Solves on an NVIDIA GPU (Turing or newer, driver 575 or newer).
+- `gpu`: Solves on an NVIDIA GPU (RTX 30 or newer, driver 575 or newer).
   The driver is opened at run time, so the program also runs without it.
   See [GPU](#gpu).
   Disabled by default.
@@ -126,8 +126,10 @@ nodes. Milliseconds per iteration with compression:
 - A small game is faster on the CPU, and starting the GPU takes about 0.2 s.
 - The game must fit in the memory of the GPU, where it takes about the same as on the CPU:
   `gpu::vram_required` tells how much. `GpuConfig` limits it, and leaves 1 GiB free by default.
-- Not on the GPU: the bunching effect, and trees that are not the same on every turn or river
-  (`remove_lines`). They give an error and leave the game ready for the CPU.
+- Not on the GPU: the bunching effect, trees that are not the same on every turn or river
+  (`remove_lines`), and, when somebody can be all-in before the river, locks that play the suits
+  merged by isomorphism in different ways. They give an error and leave the game ready for the CPU.
+  `with_config_isomorphism(.., false)` merges no suits, so then the GPU takes such locks.
 - Measure your GPU: `cargo run --release --features gpu --example gpu_bench`. Compare the results
   with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`.
 - The kernels are compiled already (`gpu/kernels.fatbin`): machine code for Blackwell, and for older

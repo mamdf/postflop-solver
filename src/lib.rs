@@ -49,7 +49,7 @@
 //!   Note that this feature assumes that, at most, only one instance of `PostFlopGame` is available
 //!   when solving in a program.
 //!   Disabled by default.
-//! - `gpu`: Solves on an NVIDIA GPU (Turing or newer, driver 575 or newer).
+//! - `gpu`: Solves on an NVIDIA GPU (RTX 30 or newer, driver 575 or newer).
 //!   The driver is opened at run time, so the program also runs without it. See [`gpu`].
 //!   Disabled by default.
 //! - `rayon`: Uses [rayon] crate for parallelization.

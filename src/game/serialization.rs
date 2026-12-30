@@ -3,6 +3,7 @@ use super::*;
 use crate::interface::*;
 use crate::utility::*;
 use std::cell::Cell;
+use std::mem;
 use std::ptr;
 
 use bincode::{
@@ -53,8 +54,20 @@ impl PostFlopGame {
             },
             _ => {
                 let num_target_storage = self.num_target_storage();
+                let num_all_nodes = self.num_nodes.iter().sum::<u64>();
+                let num_dropped_nodes = num_all_nodes - self.num_target_nodes();
                 num_target_storage.iter().map(|&x| x as u64).sum::<u64>() + self.misc_memory_usage
+                    - num_dropped_nodes * mem::size_of::<PostFlopNode>() as u64
             }
+        }
+    }
+
+    /// Returns the number of nodes that the target storage mode keeps.
+    fn num_target_nodes(&self) -> u64 {
+        match self.target_storage_mode {
+            BoardState::Flop => self.num_nodes[0],
+            BoardState::Turn => self.num_nodes[0] + self.num_nodes[1],
+            BoardState::River => self.num_nodes.iter().sum(),
         }
     }
 
@@ -145,11 +158,7 @@ impl Encode for PostFlopGame {
         self.storage_ip[0..num_storage[2]].encode(encoder)?;
         self.storage_chance[0..num_storage[3]].encode(encoder)?;
 
-        let num_nodes = match self.target_storage_mode {
-            BoardState::Flop => self.num_nodes[0] as usize,
-            BoardState::Turn => (self.num_nodes[0] + self.num_nodes[1]) as usize,
-            BoardState::River => self.node_arena.len(),
-        };
+        let num_nodes = self.num_target_nodes() as usize;
 
         // locking strategy (need to filter)
         let mut locking_strategy = self.locking_strategy.clone();
@@ -258,6 +267,8 @@ impl Decode<()> for PostFlopGame {
         // game tree
         game.node_arena = Decode::decode(decoder)?;
 
+        // It takes over what was set aside for the file.
+        game.held_memory = Held::of_load();
         game.count_memory();
 
         // initialization

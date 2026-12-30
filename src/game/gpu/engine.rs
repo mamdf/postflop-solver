@@ -93,7 +93,37 @@ pub struct GpuSolver {
     root_reach: [Buffer; 2],
     root_weights: [Vec<f32>; 2],
     vram_bytes: u64,
+    shape: Shape,
+    locks_fingerprint: u64,
     profile: std::sync::Mutex<Option<Profile>>,
+}
+
+/// What two games must have in common for the storage of one to be read as that of the other.
+#[derive(PartialEq)]
+struct Shape {
+    board: [Card; 5],
+    hands: [Vec<(Card, Card)>; 2],
+    num_nodes: [u64; 3],
+    num_storage: [u64; 3],
+    tree: String,
+}
+
+impl Shape {
+    fn of(game: &PostFlopGame) -> Self {
+        let (cards, [a, b, c]) = (&game.card_config, game.card_config.flop);
+        let lines = (&game.added_lines, &game.removed_lines);
+        Self {
+            board: [a, b, c, cards.turn, cards.river],
+            hands: game.private_cards.clone(),
+            num_nodes: game.num_nodes,
+            num_storage: [
+                game.num_storage,
+                game.num_storage_ip,
+                game.num_storage_chance,
+            ],
+            tree: format!("{:?} {lines:?}", game.tree_config),
+        }
+    }
 }
 
 /// Probability of each card that begins a street, `chance_factor` in the CPU solver: the cards that
@@ -206,6 +236,11 @@ impl Layout {
         // Equity tables, if somebody can be all-in before the river.
         let mut equity = [0; 2];
         if river > 0 && !passes[0][river].runs.is_empty() {
+            if !locks::keep_merged_suits(game) {
+                return Err(GpuError::Unsupported(
+                    "locks that are not the same for the suits that the game merges".into(),
+                ));
+            }
             let up = &tree.streets[river - 1].tables;
             for (own, bytes) in equity.iter_mut().enumerate() {
                 // `struct Equity` in `kernels.cu`.
@@ -225,7 +260,7 @@ impl Layout {
         bytes += (equity[0] + equity[1]) as u64;
         bytes += 4 * (vectors.iter().flatten().sum::<usize>() + river_parts) as u64;
         for (i, street) in tree.streets.iter().enumerate() {
-            bytes += street.tables.bytes();
+            bytes += street.tables.bytes() + 4 * locks::num_values(game, street) as u64;
             let boards = street.tables.boards.len();
             bytes += passes.iter().map(|p| p[i].bytes(boards)).sum::<u64>();
         }
@@ -244,7 +279,7 @@ impl Layout {
 }
 
 impl GpuSolver {
-    /// Copies the tree of `game` to the GPU, with every regret and strategy at zero.
+    /// Copies the tree and the locks of `game` to the GPU, with every regret and strategy at zero.
     ///
     /// Fails with [`GpuError::OutOfMemory`] before allocating when the game does not fit in the
     /// limits of `config`.
@@ -312,12 +347,12 @@ impl GpuSolver {
         let equity = [d.alloc_zeroed(equity[0])?, d.alloc_zeroed(equity[1])?];
 
         let mut tables = Vec::new();
-        let mut locks = Vec::new();
+        let mut lock_values = Vec::new();
         let mut lock_rows = Vec::new();
         for street in &mut streets {
             tables.push(TableBuffers::new(d, &mut street.tables)?);
-            let (data, rows) = lock_table(game, street);
-            locks.push(d.upload_new(&data)?);
+            let (values, rows) = locks::upload(game, d, street)?;
+            lock_values.push(values);
             lock_rows.push(rows);
         }
 
@@ -398,14 +433,17 @@ impl GpuSolver {
             river_parts,
             equity,
             split,
-            locks,
+            locks: lock_values,
             root_reach,
             root_weights,
             vram_bytes: bytes,
+            shape: Shape::of(game),
+            locks_fingerprint: locks::fingerprint(game),
             profile: Default::default(),
             device,
         };
         solver.fill_equity()?;
+        game.touch_storage();
         Ok(solver)
     }
 
@@ -825,6 +863,11 @@ impl GpuSolver {
                 "the storage of the game changed since the solver was built".into(),
             ));
         }
+        if Shape::of(game) != self.shape {
+            return Err(GpuError::Unsupported(
+                "the solver was built for another game".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -847,6 +890,8 @@ impl GpuSolver {
     /// Copies the strategies to `game`, which must be the game that the solver was built from.
     /// [`finalize`](crate::finalize) then computes the expected values as after a CPU solve.
     ///
+    /// Fails if the locks changed since then: they need a new solver.
+    ///
     /// The regrets are only needed to go on solving on the CPU.
     pub fn write_back(
         &self,
@@ -854,6 +899,11 @@ impl GpuSolver {
         include_regrets: bool,
     ) -> Result<(), GpuError> {
         self.check_storage(game)?;
+        if locks::fingerprint(game) != self.locks_fingerprint {
+            return Err(GpuError::Unsupported(
+                "the locks of the game changed since the solver was built".into(),
+            ));
+        }
         for street in &self.streets {
             for node in &street.nodes {
                 let Kind::Action { player, children } = &node.kind else {
@@ -1064,47 +1114,8 @@ impl TableBuffers {
 
 /// Position of a hand's action in the row of a node with `na` actions: the actions of each pair of
 /// hands are next to each other.
-fn place(hand: usize, action: usize, na: usize) -> usize {
+pub(super) fn place(hand: usize, action: usize, na: usize) -> usize {
     (hand / 2 * na + action) * 2 + hand % 2
-}
-
-/// Locked strategies of a street in device order, and where the row of each board begins.
-fn lock_table(
-    game: &PostFlopGame,
-    street: &Street,
-) -> (Vec<f32>, std::collections::HashMap<usize, Vec<u64>>) {
-    let mut data = Vec::new();
-    let mut rows = std::collections::HashMap::new();
-    let tables = &street.tables;
-    for (id, node) in street.nodes.iter().enumerate().filter(|(_, n)| n.locked) {
-        let Kind::Action { player, children } = &node.kind else {
-            continue;
-        };
-        let (stride, hands) = (tables.stride[*player], game.private_cards[*player].len());
-        let mut row = Vec::with_capacity(node.arena.len());
-        for (b, &arena) in node.arena.iter().enumerate() {
-            let arena = game.node_arena[arena as usize].lock();
-            let lock = game.locking_strategy(&arena);
-            if lock.is_empty() {
-                row.push(u64::MAX);
-                continue;
-            }
-            row.push(data.len() as u64);
-            let order = &tables.order[tables.boards[b].tab as usize][*player];
-            let (at, na) = (data.len(), children.len());
-            data.resize(at + na * stride, -1.0);
-            for a in 0..na {
-                for (i, &h) in order.iter().enumerate() {
-                    let x = lock[a * hands + h as usize];
-                    if x.is_sign_positive() {
-                        data[at + place(i, a, na)] = x;
-                    }
-                }
-            }
-        }
-        rows.insert(id, row);
-    }
-    (data, rows)
 }
 
 fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> SharedLayout {

@@ -11,6 +11,7 @@ mod device;
 mod engine;
 #[cfg(feature = "gpu-host")]
 mod host;
+mod locks;
 mod plan;
 mod river;
 mod tables;
@@ -125,6 +126,11 @@ fn open(config: &GpuConfig) -> Result<Device, GpuError> {
 fn check_supported(game: &PostFlopGame) -> Result<(), GpuError> {
     if game.state <= State::Uninitialized {
         return Err(GpuError::Unsupported("the game is not initialized".into()));
+    }
+    if game.state >= State::MemoryAllocated && !game.has_full_storage() {
+        return Err(GpuError::Unsupported(
+            "a game loaded without its last streets".into(),
+        ));
     }
     if game.bunching_num_dead_cards != 0 {
         return Err(GpuError::Unsupported("the bunching effect".into()));

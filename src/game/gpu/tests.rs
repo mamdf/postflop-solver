@@ -8,7 +8,10 @@ use crate::interface::GameNode;
 use crate::solver::{solve_player, solve_with_result};
 use crate::utility::*;
 use crate::{card_from_str, flop_from_str};
+#[cfg(feature = "bincode")]
+use crate::{load_data_from_std_read, save_data_into_std_write};
 
+#[derive(Clone, Copy)]
 struct Spot {
     ranges: [&'static str; 2],
     board: &'static str,
@@ -133,20 +136,24 @@ fn clear_blocked_hands(cpu: &mut [Vec<f32>; 2], gpu: &[Vec<f32>; 2], actions: us
     }
 }
 
-/// Both solvers do each half iteration from the same state and must store the same.
 fn check_with(
     spot: &Spot,
     compressed: bool,
     config: &GpuConfig,
     prepare: impl Fn(&mut PostFlopGame),
 ) {
-    let build = || {
+    let games = [0; 2].map(|_| {
         let mut game = game(spot);
         game.allocate_memory(compressed);
         prepare(&mut game);
         game
-    };
-    let (mut cpu, mut gpu) = (build(), build());
+    });
+    check_games(games, config);
+}
+
+/// Both solvers do each half iteration of the same game from the same state and must store the same.
+fn check_games([mut cpu, mut gpu]: [PostFlopGame; 2], config: &GpuConfig) {
+    let compressed = cpu.is_memory_allocated().unwrap();
     let mut solver = GpuSolver::new(&gpu, config).unwrap();
     // One 16-bit step is 3.1e-5 of the largest value.
     let step = if compressed { 7e-5 } else { 1e-5 };
@@ -418,4 +425,181 @@ fn refuses_trees_that_differ_between_boards() {
     game.remove_lines(&[]).unwrap();
     game.allocate_memory(true);
     assert!(GpuSolver::new(&game, &config()).is_ok());
+}
+
+/// Makes out of position always bet with the hands of `suit`, and check with the other ones.
+fn lock_by_suit(game: &mut PostFlopGame, history: &[usize], suit: Card) {
+    game.apply_history(history);
+    let cards = game.private_cards(game.current_player()).to_vec();
+    let (hands, actions) = (cards.len(), game.available_actions().len());
+    let mut strategy = vec![0.0; hands * actions];
+    for (h, &(a, b)) in cards.iter().enumerate() {
+        let bet = a & 3 == suit || b & 3 == suit;
+        strategy[if bet { hands + h } else { h }] = 1.0;
+    }
+    game.lock_current_strategy(&strategy);
+    game.back_to_root();
+}
+
+#[test]
+fn locks_by_suit() {
+    let [club, diamond, heart, spade] = [0, 1, 2, 3];
+    let card = |s: &str| card_from_str(s).unwrap() as usize;
+    let supported = |board, history: &[usize], suit| {
+        let mut game = game(&Spot {
+            board,
+            turn_bets: "a",
+            ..FLOP
+        });
+        game.allocate_memory(true);
+        lock_by_suit(&mut game, history, suit);
+        match GpuSolver::new(&game, &config()) {
+            Ok(_) => true,
+            Err(GpuError::Unsupported(_)) => false,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    // The flop merges clubs and spades, and after a turn of another suit so does the river.
+    assert!(!supported("QhJd2h", &[], club));
+    assert!(!supported("QhJd2h", &[], spade));
+    assert!(supported("QhJd2h", &[], diamond));
+    assert!(!supported("QhJd2h", &[0, 0, card("7d")], spade));
+    assert!(supported("QhJd2h", &[0, 0, card("7c")], spade));
+    assert!(!supported(
+        "QhJd2h",
+        &[0, 0, card("7d"), 0, 0, card("8d")],
+        spade
+    ));
+    assert!(supported(
+        "QhJd2h",
+        &[0, 0, card("7d"), 0, 0, card("8c")],
+        spade
+    ));
+    // Clubs, diamonds and spades: with a turn of one of them, the river merges the other two.
+    assert!(supported("QhJh2h", &[], heart));
+    assert!(!supported("QhJh2h", &[0, 0, card("7c")], spade));
+    assert!(supported("QhJh2h", &[0, 0, card("7c")], club));
+
+    // Without merged suits the GPU solves it, and with them if the lock is symmetric.
+    let spot = Spot {
+        board: "QhJd2h",
+        ..FLOP
+    };
+    check_with(&spot, false, &config(), |game| {
+        lock_by_suit(game, &[], diamond)
+    });
+    let games = [0; 2].map(|_| {
+        let merged = game(&spot);
+        let tree = ActionTree::new(merged.tree_config().clone()).unwrap();
+        let cards = merged.card_config().clone();
+        let mut game = PostFlopGame::with_config_isomorphism(cards, tree, false).unwrap();
+        game.allocate_memory(false);
+        lock_by_suit(&mut game, &[], spade);
+        game
+    });
+    check_games(games, &config());
+}
+
+#[test]
+fn counts_its_memory() {
+    let count = |board, locked: bool| {
+        let mut game = game(&Spot { board, ..SPOT });
+        game.allocate_memory(true);
+        if locked {
+            lock_every_node(&mut game, &mut Vec::new());
+        }
+        let needed = vram_required(&game, &config()).unwrap();
+        let before = device::allocated();
+        let solver = GpuSolver::new(&game, &config()).unwrap();
+        assert_eq!(solver.vram_bytes(), needed);
+        // The programs of the river are not in it: some KiB.
+        let extra = (device::allocated() - before) as i64 - needed as i64;
+        assert!((0..64 << 10).contains(&extra), "{board} {locked}: {extra}");
+        needed
+    };
+    for board in ["QhJd2h7c4s", "QhJd2h7c"] {
+        let (free, locked) = (count(board, false), count(board, true));
+        assert!(locked > free, "{free} {locked}");
+    }
+}
+
+fn lock_every_node(game: &mut PostFlopGame, history: &mut Vec<usize>) {
+    game.apply_history(history);
+    if game.is_terminal_node() {
+        return;
+    }
+    let mut next: Vec<usize> = (0..game.available_actions().len()).collect();
+    if game.is_chance_node() {
+        let cards = game.available_actions();
+        next = cards
+            .iter()
+            .map(|action| match action {
+                Action::Chance(card) => *card as usize,
+                _ => unreachable!(),
+            })
+            .collect();
+    } else {
+        let hands = game.private_cards(game.current_player()).len();
+        game.lock_current_strategy(&vec![1.0; hands * next.len()]);
+    }
+    for action in next {
+        history.push(action);
+        lock_every_node(game, history);
+        history.pop();
+    }
+}
+
+#[test]
+fn refuses_another_game() {
+    let spot = Spot {
+        board: "QhJd2h7c",
+        ..SPOT
+    };
+    let build = |spot: &Spot| {
+        let mut game = game(spot);
+        game.allocate_memory(true);
+        game
+    };
+    let mut first = build(&spot);
+    let mut solver = GpuSolver::new(&first, &config()).unwrap();
+    for other in [
+        Spot { ..FLOP },
+        Spot {
+            board: "QhJd2h7d",
+            ..spot
+        },
+        Spot { stack: 210, ..spot },
+        Spot {
+            ranges: [WIDE, TIGHT],
+            ..spot
+        },
+    ] {
+        let mut other = build(&other);
+        for result in [
+            solver.load_state(&other),
+            solver.write_back(&mut other, true),
+        ] {
+            assert!(matches!(result, Err(GpuError::Unsupported(_))));
+        }
+    }
+    solver.load_state(&build(&spot)).unwrap();
+    solver.write_back(&mut first, true).unwrap();
+    // The solver does not have the locks of later.
+    lock_by_suit(&mut first, &[], 0);
+    let result = solver.write_back(&mut first, true);
+    assert!(matches!(result, Err(GpuError::Unsupported(_))));
+}
+
+#[test]
+#[cfg(feature = "bincode")]
+fn refuses_a_game_without_its_river() {
+    let mut game = game(&FLOP);
+    game.allocate_memory(true);
+    finalize(&mut game);
+    game.set_target_storage_mode(BoardState::Turn).unwrap();
+    let mut file = Vec::new();
+    save_data_into_std_write(&game, "", &mut file, None).unwrap();
+    let (game, _): (PostFlopGame, _) = load_data_from_std_read(&mut &file[..], None).unwrap();
+    let result = vram_required(&game, &config());
+    assert!(matches!(result, Err(GpuError::Unsupported(_))));
 }

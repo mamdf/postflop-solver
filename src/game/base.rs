@@ -236,9 +236,12 @@ impl PostFlopGame {
         }
 
         self.reset_bunching_effect();
-        self.set_bunching_effect_internal(bunching_data)?;
-
-        Ok(())
+        // The tables double when they are full: at the worst moment they take 2.5 times as much.
+        let bytes = 3 * self.memory_usage_bunching();
+        self.held_memory.grow("the bunching effect", bytes)?;
+        let result = self.set_bunching_effect_internal(bunching_data);
+        self.count_memory();
+        result
     }
 
     /// Resets the bunching effect configuration. The current node will also be reset to the root.
@@ -253,6 +256,7 @@ impl PostFlopGame {
         self.bunching_num_river = Default::default();
         self.bunching_coef_flop = Default::default();
         self.bunching_coef_turn = Default::default();
+        self.count_memory();
         self.back_to_root();
     }
 
@@ -678,7 +682,8 @@ impl PostFlopGame {
         let bytes =
             num_bytes * (2 * self.num_storage + self.num_storage_ip + self.num_storage_chance);
         // The storage that it already has goes away first.
-        crate::memory::check("the game", bytes.saturating_sub(self.storage_bytes()))?;
+        let more = bytes.saturating_sub(self.storage_bytes());
+        self.held_memory.grow("the game", more)?;
 
         self.state = State::MemoryAllocated;
         self.is_compression_enabled = enable_compression;
@@ -702,21 +707,40 @@ impl PostFlopGame {
         Ok(())
     }
 
+    /// Makes the system give the memory of the storage now. A solve on the GPU fills it only at the
+    /// end, and until then other processes would count it as free.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn touch_storage(&self) {
+        const PAGE: usize = 4096;
+        for storage in self.storage() {
+            // As an address, because threads do not share pointers.
+            let start = storage.as_ptr() as usize;
+            into_par_iter(0..storage.len().div_ceil(PAGE)).for_each(|page| {
+                let at = (start + page * PAGE) as *mut u8;
+                unsafe { at.write_volatile(at.read_volatile()) };
+            });
+        }
+    }
+
     fn storage_bytes(&self) -> u64 {
+        let storage = self.storage();
+        storage.iter().map(|x| x.len() as u64).sum()
+    }
+
+    fn storage(&self) -> [&Vec<u8>; 4] {
         [
             &self.storage1,
             &self.storage2,
             &self.storage_ip,
             &self.storage_chance,
         ]
-        .iter()
-        .map(|storage| storage.len() as u64)
-        .sum()
     }
 
     /// Counts the memory of the game for the limit of the process.
     pub(super) fn count_memory(&mut self) {
-        let bytes = self.storage_bytes() + vec_memory_usage(&self.node_arena);
+        let bytes = self.storage_bytes()
+            + vec_memory_usage(&self.node_arena)
+            + vec_memory_usage(&self.bunching_arena);
         self.held_memory.set(bytes);
     }
 
@@ -902,7 +926,7 @@ impl PostFlopGame {
         self.node_arena = Vec::new();
         self.clear_storage();
         self.count_memory();
-        crate::memory::check(
+        self.held_memory.grow(
             "the game tree",
             mem::size_of::<PostFlopNode>() as u64 * total_num_nodes,
         )?;

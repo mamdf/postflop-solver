@@ -81,6 +81,15 @@ pub(super) struct Launch<'a> {
     pub constants: Option<&'a Constants>,
 }
 
+#[cfg(test)]
+thread_local!(static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Device memory that this thread has allocated since it began.
+#[cfg(all(test, feature = "gpu-host"))]
+pub fn allocated() -> u64 {
+    ALLOCATED.with(|total| total.get())
+}
+
 impl Device {
     pub fn name(&self) -> String {
         match self {
@@ -103,6 +112,8 @@ impl Device {
         if bytes == 0 {
             return Ok(Buffer::empty());
         }
+        #[cfg(test)]
+        ALLOCATED.with(|total| total.set(total.get() + bytes as u64));
         match self {
             Device::Cuda(cuda) => Ok(Buffer {
                 ptr: cuda.alloc(bytes)?,

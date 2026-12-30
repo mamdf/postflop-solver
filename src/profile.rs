@@ -813,6 +813,8 @@ pub fn evaluate_source(
         matching: opts.matching,
     };
     if opts.fill_iterations > 0 {
+        // The locks of every node, besides the storage that the iterations fill.
+        crate::memory::check("the locks", 4 * game.storage_counts().num_storage)?;
         lock_source(game, source, lock([true, true]))?;
         for i in 0..opts.fill_iterations {
             solve_step(game, i);
