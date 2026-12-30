@@ -229,5 +229,9 @@ fn main() {
             "  CPU: {cpu_ms:.3} ms per iteration; the GPU is {:.1}x faster",
             cpu_ms / gpu_ms
         );
+        println!(
+            "  CPU: exploitability after {cpu_iterations}: {:.4}% of the pot",
+            compute_exploitability(&game) / spot.pot as f32 * 100.0
+        );
     }
 }
