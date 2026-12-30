@@ -991,18 +991,18 @@ FN void runout(const Params& p, u32 block, u32 threads, u32* mem) {
         if (h < usp) {
             const u32* from = ptr<u32>(p.equity) + ((u64)pb * usp + h) * (stride / 2);
             float win[L], lose[L], meet[L];
-            UNROLL(L)
+            UNROLL_ALL
             for (u32 l = 0; l < L; l++) win[l] = lose[l] = meet[l] = 0.f;
             for (u32 o = 0; o < stride; o += 8) {
                 const u4 cards = load_u4(from + o / 2);
-                UNROLL(8)
+                UNROLL_ALL
                 for (u32 i = 0; i < 8; i++) {
                     const u32 c = cards.v[i / 2] >> (16 * (i & 1));
                     const u32 w = c & 0xff, x = (c >> 8) & 0x7f;
                     const f4 r0 = load_f4(reach + (o + i) * L), r1 = load_f4(reach + (o + i) * L + 4);
                     const float a = KIND == RUN_SYMMETRIC ? (float)((i32)w - (i32)x) : (float)w;
                     const float b = (float)x, m = (float)((c >> 15) & 1);
-                    UNROLL(4)
+                    UNROLL_ALL
                     for (u32 l = 0; l < 4; l++) {
                         win[l] = fma_(a, r0.v[l], win[l]);
                         win[l + 4] = fma_(a, r1.v[l], win[l + 4]);
@@ -1015,7 +1015,7 @@ FN void runout(const Params& p, u32 block, u32 threads, u32* mem) {
                     }
                 }
             }
-            UNROLL(L)
+            UNROLL_ALL
             for (u32 l = 0; l < L; l++) {
                 const RunDesc run = runs[l];
                 if (run.up_cfv == PFS_NONE) continue;

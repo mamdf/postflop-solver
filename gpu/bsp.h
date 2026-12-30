@@ -14,6 +14,7 @@
 #define SYNC __syncthreads()
 // Unrolls a loop over the `N` actions of a node, unless the number is not known (0).
 #define UNROLL(N) _Pragma("unroll (N ? N : 1)")
+#define UNROLL_ALL _Pragma("unroll")
 extern __shared__ u32 pfs_shared[];
 #define KERNEL(name, body) \
     extern "C" __global__ void name(Params p) { body(p, blockIdx.x, blockDim.x, pfs_shared); }
@@ -135,6 +136,7 @@ FN void warp_max(LV<float>& x, u32) {
 #define PAR(t) for (u32 t = 0; t < threads; t++)
 #define SYNC ((void)0)
 #define UNROLL(N)
+#define UNROLL_ALL
 #define KERNEL(name, body) \
     static void name(const Params& p, u32 block, u32 threads, u32* mem) { body(p, block, threads, mem); }
 #define PFS_HOST_THREADS 1024
