@@ -10,9 +10,9 @@ pub(super) const DUMMY_CARD: usize = 52;
 pub(super) const CARD_STARTS: usize = DUMMY_CARD + 2;
 /// Largest number of actions of a node.
 pub(super) const MAX_ACTIONS: usize = 16;
-/// Largest numbers of reach and value slots of a river program.
-pub(super) const REACH_SLOTS: usize = 24;
-pub(super) const VALUE_SLOTS: usize = 24;
+/// Largest number of vectors that a river program holds at once.
+pub(super) const RIVER_SLOTS: usize = 64;
+pub(super) const NO_SLOT: u8 = u8::MAX;
 
 pub(super) const ACT_CHILD: u32 = 0;
 pub(super) const ACT_FOLD: u32 = 1;
@@ -20,7 +20,6 @@ pub(super) const ACT_SHOWDOWN: u32 = 2;
 
 pub(super) const NODE_FOLD: u32 = 1;
 pub(super) const NODE_SHOWDOWN: u32 = 2;
-pub(super) const NODE_NO_STORE: u32 = 4;
 pub(super) const NODE_OWN: u32 = 8;
 pub(super) const NODE_ADD: u32 = 16;
 
@@ -37,6 +36,7 @@ unsafe impl Pod for f32 {}
 unsafe impl Pod for NodeDesc {}
 unsafe impl Pod for ActDesc {}
 unsafe impl Pod for LineDesc {}
+unsafe impl Pod for RiverOp {}
 unsafe impl Pod for BoardDesc {}
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,6 +68,24 @@ pub(super) struct ActDesc {
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
+pub(super) struct RiverOp {
+    pub store: u64,
+    pub scale: u32,
+    pub lock: i32,
+    pub af: f32,
+    pub aw: f32,
+    pub al: f32,
+    pub at: f32,
+    pub acts: [u8; MAX_ACTIONS],
+    pub reach: u8,
+    pub cfv: u8,
+    pub na: u8,
+    pub flags: u8,
+    pub pad: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub(super) struct LineDesc {
     pub up_reach: u32,
     pub up_cfv: u32,
@@ -92,7 +110,6 @@ pub(super) struct BoardDesc {
 pub(super) struct Params {
     pub strat: u64,
     pub regret: u64,
-    pub sscale: u64,
     pub rscale: u64,
     pub reach: u64,
     pub cfv: u64,
@@ -102,6 +119,7 @@ pub(super) struct Params {
     pub acts: u64,
     pub slots: u64,
     pub lines: u64,
+    pub groups: u64,
     pub boards: u64,
     pub cards_own: u64,
     pub cards_opp: u64,
@@ -119,6 +137,7 @@ pub(super) struct Params {
     pub n_nodes: u32,
     pub n_boards: u32,
     pub up_boards: u32,
+    pub n_groups: u32,
     pub n_parts: u32,
     pub so: u32,
     pub sp: u32,
@@ -128,7 +147,8 @@ pub(super) struct Params {
     pub player: u32,
     pub alpha: f32,
     pub beta: f32,
-    pub gamma: f32,
+    pub keep: f32,
+    pub gain: f32,
     pub chance: f32,
 }
 
@@ -158,6 +178,8 @@ kernels! {
     OwnBest = "own_best",
     RiverSolveI16 = "river_solve_i16",
     RiverSolveF32 = "river_solve_f32",
+    RiverGeneralI16 = "river_general_i16",
+    RiverGeneralF32 = "river_general_f32",
     RiverEvI16 = "river_ev_i16",
     RiverEvF32 = "river_ev_f32",
     RiverBestI16 = "river_best_i16",
@@ -166,6 +188,7 @@ kernels! {
 
 /// Shared memory of a block that evaluates terminal nodes, in bytes (`struct Shared` in
 /// `kernels.cu`). `largest`: the longest hand vector that the block handles.
-pub(super) fn shared_bytes(opponent_stride: usize, largest: usize) -> usize {
-    4 * (largest + 3 * opponent_stride + 12 + 2 * CARD_STARTS + 2 * 32)
+pub(super) fn shared_bytes(opponent_stride: usize, largest: usize, river_slots: usize) -> usize {
+    let fixed = 2 * 32 + 3 * CARD_STARTS + 2;
+    4 * (fixed + largest + 4 + 2 * opponent_stride + 4 + river_slots * largest)
 }

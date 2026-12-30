@@ -27,6 +27,7 @@ struct LV {
 struct alignas(16) f4 { float v[4]; };
 struct alignas(16) u4 { u32 v[4]; };
 struct alignas(8) s4 { u16 v[4]; };
+struct alignas(8) w2 { u32 v[2]; };
 
 template <class T>
 FN const T* ptr(u64 p) { return reinterpret_cast<const T*>(p); }
@@ -56,10 +57,14 @@ FN s4 load_s4(const u16* p) {
     r.v[2] = (u16)(x.y & 0xffff); r.v[3] = (u16)(x.y >> 16);
     return r;
 }
-FN void store_s4(u16* p, const s4& a) {
-    *reinterpret_cast<uint2*>(p) =
-        make_uint2((u32)a.v[0] | ((u32)a.v[1] << 16), (u32)a.v[2] | ((u32)a.v[3] << 16));
+template <class T>
+FN w2 load_w2(const T* p) {
+    uint2 x = *reinterpret_cast<const uint2*>(p);
+    w2 r; r.v[0] = x.x; r.v[1] = x.y;
+    return r;
 }
+template <class T>
+FN void store_w2(T* p, const w2& a) { *reinterpret_cast<uint2*>(p) = make_uint2(a.v[0], a.v[1]); }
 
 FN float fmaxf_(float a, float b) { return fmaxf(a, b); }
 FN float fabsf_(float a) { return fabsf(a); }
@@ -150,6 +155,7 @@ struct LV {
 struct f4 { float v[4]; };
 struct u4 { u32 v[4]; };
 struct s4 { u16 v[4]; };
+struct w2 { u32 v[2]; };
 
 template <class T>
 FN const T* ptr(u64 p) { return reinterpret_cast<const T*>(p); }
@@ -163,7 +169,10 @@ FN void store_f4(float* p, const f4& a) { memcpy(p, &a, sizeof a); }
 FN u4 load_u4(const u32* p) { return load4_<u4>(p); }
 FN void store_u4(u32* p, const u4& a) { memcpy(p, &a, sizeof a); }
 FN s4 load_s4(const u16* p) { return load4_<s4>(p); }
-FN void store_s4(u16* p, const s4& a) { memcpy(p, &a, sizeof a); }
+template <class T>
+FN w2 load_w2(const T* p) { return load4_<w2>(p); }
+template <class T>
+FN void store_w2(T* p, const w2& a) { memcpy(p, &a, sizeof a); }
 
 FN float fmaxf_(float a, float b) { return a > b ? a : b; }
 FN float fabsf_(float a) { return fabsf(a); }

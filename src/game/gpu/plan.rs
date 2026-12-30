@@ -191,6 +191,10 @@ pub(super) struct StreetPass {
     pub forward: Vec<Level>,
     /// Traverser levels from the leaves up. Empty on the river.
     pub backward: Vec<Level>,
+    /// River only: the programs of the lines, instead of `nodes` and `acts`, and the vectors that
+    /// they need at once.
+    pub ops: Vec<RiverOp>,
+    pub river_slots: usize,
     /// Vectors per board in the reach and value buffers of the street.
     pub reach_slots: u32,
     pub cfv_slots: u32,
@@ -463,34 +467,56 @@ impl StreetPass {
             street,
             own,
             pass: StreetPass::default(),
-            reach: Slots::default(),
-            values: Slots::default(),
+            used: Vec::new(),
         };
         let mut lines = Vec::new();
         for line in &street.lines {
             let (up_reach, up_cfv) = line.up(up);
-            let op0 = b.pass.nodes.len() as u32;
-            let (reach, value) = (b.reach.take(), b.values.take());
-            b.emit(line.root, reach, value, false);
-            b.reach.free(reach);
-            b.values.free(value);
+            let op0 = b.pass.ops.len() as u32;
+            let reach = b.take();
+            let out = b.emit(line.root, reach, true, None);
+            b.free(out);
             lines.push(LineDesc {
                 up_reach,
                 up_cfv,
+                reach,
+                slots: out,
                 op0,
-                nops: b.pass.nodes.len() as u32 - op0,
+                nops: b.pass.ops.len() as u32 - op0,
                 ..Default::default()
             });
         }
-        if b.reach.used.len() > REACH_SLOTS || b.values.used.len() > VALUE_SLOTS {
+        b.pass.river_slots = b.used.len();
+        if b.used.len() > RIVER_SLOTS {
             return Err(GpuError::Unsupported(
                 "the river tree has too many bet sizes".into(),
             ));
         }
-        // Blocks start in this order: the long ones must not be the last.
-        lines.sort_by_key(|line| std::cmp::Reverse(line.nops));
         b.pass.lines = lines;
         Ok(b.pass)
+    }
+
+    /// Splits the lines of the river into `n` groups with about the same work. Gives the first
+    /// line of each group, and the end.
+    pub fn group_lines(&mut self, n: usize) -> Vec<u32> {
+        // Loading the reach of a line and adding up its values costs about as much as a node.
+        let cost = |line: &LineDesc| line.nops as u64 + 1;
+        self.lines.sort_by_key(|line| std::cmp::Reverse(cost(line)));
+        let mut groups = vec![(0u64, Vec::new()); n.clamp(1, self.lines.len())];
+        for line in &self.lines {
+            let least = groups.iter_mut().min_by_key(|group| group.0);
+            let least = least.expect("there is a group");
+            least.0 += cost(line);
+            least.1.push(*line);
+        }
+        // Blocks start in this order: the long ones must not be the last.
+        groups.sort_by_key(|group| std::cmp::Reverse(group.0));
+        let mut first = vec![0];
+        for (_, lines) in &groups {
+            first.push(first[first.len() - 1] + lines.len() as u32);
+        }
+        self.lines = groups.into_iter().flat_map(|group| group.1).collect();
+        first
     }
 
     pub fn bytes(&self, boards: usize) -> u64 {
@@ -498,17 +524,21 @@ impl StreetPass {
             + std::mem::size_of_val(&self.acts[..])
             + std::mem::size_of_val(&self.slots[..])
             + std::mem::size_of_val(&self.lines[..])
+            + std::mem::size_of_val(&self.ops[..])
             + self.locked.len() * boards * 8) as u64
     }
 }
 
-/// Slots of a river block, taken and freed while the program is written.
-#[derive(Default)]
-struct Slots {
+struct RiverBuilder<'a> {
+    game: &'a PostFlopGame,
+    street: &'a Street,
+    own: usize,
+    pass: StreetPass,
+    /// Slots of the block that are taken at this point of the program.
     used: Vec<bool>,
 }
 
-impl Slots {
+impl RiverBuilder<'_> {
     fn take(&mut self) -> u32 {
         let free = self.used.iter().position(|used| !used);
         let slot = free.unwrap_or_else(|| {
@@ -522,34 +552,24 @@ impl Slots {
     fn free(&mut self, slot: u32) {
         self.used[slot as usize] = false;
     }
-}
 
-struct RiverBuilder<'a> {
-    game: &'a PostFlopGame,
-    street: &'a Street,
-    own: usize,
-    pass: StreetPass,
-    reach: Slots,
-    values: Slots,
-}
-
-impl RiverBuilder<'_> {
-    /// Value slots that the subtree takes besides its result.
+    /// About how many slots the subtree takes besides its reach and its result.
     fn need(&self, id: usize) -> usize {
         let Kind::Action { player, children } = &self.street.nodes[id].kind else {
             return 0;
         };
         let mut needs: Vec<usize> = self.going_on(children).map(|c| self.need(c)).collect();
-        if *player != self.own {
-            return needs.into_iter().max().unwrap_or(0);
-        }
         needs.sort_unstable_by_key(|&n| std::cmp::Reverse(n));
-        needs
-            .iter()
-            .enumerate()
-            .map(|(i, n)| i + 1 + n)
-            .max()
-            .unwrap_or(0)
+        let waiting = |i: usize, count: usize| {
+            if *player == self.own {
+                i + 1 // results of the previous children
+            } else {
+                count - i // reach of the next ones
+            }
+        };
+        let count = needs.len();
+        let needs = needs.iter().enumerate();
+        needs.map(|(i, n)| waiting(i, count) + n).max().unwrap_or(0)
     }
 
     fn going_on<'c>(&'c self, children: &'c [usize]) -> impl Iterator<Item = usize> + 'c {
@@ -557,82 +577,101 @@ impl RiverBuilder<'_> {
         children.iter().copied().filter(move |c| action(c))
     }
 
-    /// Writes the program of a subtree that the opponent reaches with slot `reach`. Its values go
-    /// to slot `out`, on top of what is there when `add`.
-    fn emit(&mut self, id: usize, reach: u32, out: u32, add: bool) {
+    fn op(&mut self, id: usize, children: &[usize], slots: &[(usize, u32)]) -> RiverOp {
+        let node = &self.street.nodes[id];
+        let mut desc = NodeDesc::default();
+        let mut op = RiverOp {
+            store: node.store,
+            scale: node.scale as u32,
+            lock: -1,
+            na: children.len() as u8,
+            cfv: NO_SLOT,
+            ..Default::default()
+        };
+        if node.locked {
+            op.lock = self.pass.locked.len() as i32;
+            self.pass.locked.push(id);
+        }
+        for (act, &c) in op.acts.iter_mut().zip(children) {
+            let child = &self.street.nodes[c];
+            let end = self.pass.terminal(self.game, child, self.own, &mut desc);
+            let (kind, slot) = match end {
+                Some(end) => (end.kind, 0),
+                None => (
+                    ACT_CHILD,
+                    slots.iter().find(|x| x.0 == c).expect("a slot").1,
+                ),
+            };
+            // `build_river` refuses programs with more slots
+            *act = (kind << 6) as u8 | (slot as usize % RIVER_SLOTS) as u8;
+        }
+        (op.af, op.aw, op.al, op.at) = (desc.af, desc.aw, desc.al, desc.at);
+        op.flags = desc.flags as u8;
+        op
+    }
+
+    /// Writes the program of a subtree that the opponent reaches with slot `reach`, which nobody
+    /// else needs when `last`. Its values go to `out`, on top of what is there, or to a new slot.
+    /// Gives that slot. The reach slot is free afterwards when `last`.
+    fn emit(&mut self, id: usize, reach: u32, last: bool, out: Option<u32>) -> u32 {
         let street = self.street;
-        let node = &street.nodes[id];
-        let add_flag = |add| if add { NODE_ADD } else { 0 };
-        match &node.kind {
+        let ends = |op: &RiverOp| op.flags & (NODE_FOLD | NODE_SHOWDOWN) as u8 != 0;
+        let own_node = |b: &mut Self, children: &[usize], slots: &[(usize, u32)]| {
+            let mut op = b.op(id, children, slots);
+            slots.iter().for_each(|x| b.free(x.1));
+            let terminals = ends(&op);
+            // The values are written after everything is read. The last child freed the reach if
+            // this node does not read it.
+            if last && terminals {
+                b.free(reach);
+            }
+            let to = out.unwrap_or_else(|| b.take());
+            op.reach = if terminals { reach as u8 } else { 0 };
+            op.cfv = to as u8;
+            op.flags |= (NODE_OWN | if out.is_some() { NODE_ADD } else { 0 }) as u8;
+            b.pass.ops.push(op);
+            to
+        };
+        match &street.nodes[id].kind {
             Kind::Action { player, children } if *player == self.own => {
                 // The child that needs most slots first: the results of the others would wait.
                 let mut order: Vec<usize> = self.going_on(children).collect();
                 order.sort_by_key(|&c| std::cmp::Reverse(self.need(c)));
-                let mut slots = std::collections::HashMap::new();
-                for c in order {
-                    let slot = self.values.take();
-                    self.emit(c, reach, slot, false);
-                    slots.insert(c, slot);
+                let mut slots = Vec::new();
+                let last_child = last && order.len() == children.len();
+                for (i, &c) in order.iter().enumerate() {
+                    let last = last_child && i + 1 == order.len();
+                    slots.push((c, self.emit(c, reach, last, None)));
                 }
-                let mut desc = self.pass.describe(street, id, children.len());
-                desc.reach = reach;
-                desc.cfv = out;
-                desc.flags = NODE_OWN | add_flag(add);
-                for c in children {
-                    let child = &street.nodes[*c];
-                    let act = self.pass.terminal(self.game, child, self.own, &mut desc);
-                    self.pass.acts.push(act.unwrap_or_else(|| ActDesc {
-                        kind: ACT_CHILD,
-                        a: slots[c],
-                        ..Default::default()
-                    }));
-                }
-                self.pass.nodes.push(desc);
-                slots.into_values().for_each(|slot| self.values.free(slot));
+                own_node(self, children, &slots)
             }
             Kind::Action { children, .. } => {
-                let mut desc = self.pass.describe(street, id, children.len());
-                desc.reach = reach;
-                let mut next = Vec::new();
-                for &c in children {
-                    let child = &street.nodes[c];
-                    let act = self.pass.terminal(self.game, child, self.own, &mut desc);
-                    self.pass.acts.push(act.unwrap_or_else(|| {
-                        let slot = self.reach.take();
-                        next.push((c, slot));
-                        ActDesc {
-                            kind: ACT_CHILD,
-                            a: slot,
-                            ..Default::default()
-                        }
-                    }));
+                // Its reach is read before that of its children is written.
+                if last {
+                    self.free(reach);
                 }
-                let ends = desc.flags & (NODE_FOLD | NODE_SHOWDOWN) != 0;
-                desc.cfv = if ends { out } else { NONE };
-                desc.flags |= add_flag(add);
-                self.pass.nodes.push(desc);
-                let mut add = add || ends;
-                for (c, slot) in next {
-                    self.emit(c, slot, out, add);
-                    self.reach.free(slot);
-                    add = true;
+                let mut order: Vec<usize> = self.going_on(children).collect();
+                order.sort_by_key(|&c| std::cmp::Reverse(self.need(c)));
+                let slots: Vec<_> = order.into_iter().map(|c| (c, self.take())).collect();
+                let mut op = self.op(id, children, &slots);
+                op.reach = reach as u8;
+                let mut to = out;
+                if ends(&op) {
+                    let slot = out.unwrap_or_else(|| self.take());
+                    op.cfv = slot as u8;
+                    if out.is_some() {
+                        op.flags |= NODE_ADD as u8;
+                    }
+                    to = Some(slot);
                 }
+                self.pass.ops.push(op);
+                for (c, slot) in slots {
+                    to = Some(self.emit(c, slot, true, to));
+                }
+                to.expect("a node has actions")
             }
             // An all-in that runs out to the river: a showdown right at the line's root.
-            _ => {
-                let mut desc = NodeDesc {
-                    reach,
-                    cfv: out,
-                    act: self.pass.acts.len() as u32,
-                    na: 1,
-                    lock: -1,
-                    ..Default::default()
-                };
-                let act = self.pass.terminal(self.game, node, self.own, &mut desc);
-                desc.flags |= NODE_OWN | NODE_NO_STORE | add_flag(add);
-                self.pass.acts.extend(act);
-                self.pass.nodes.push(desc);
-            }
+            _ => own_node(self, &[id], &[]),
         }
     }
 }

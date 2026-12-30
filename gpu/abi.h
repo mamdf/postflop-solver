@@ -26,17 +26,15 @@ enum { ACT_CHILD = 0, ACT_FOLD = 1, ACT_SHOWDOWN = 2 };
 enum {
     NODE_FOLD = 1,      // an action is a fold
     NODE_SHOWDOWN = 2,  // an action goes to showdown
-    NODE_NO_STORE = 4,  // all-in run-out: a showdown without a decision
     NODE_OWN = 8,       // the traverser acts (river programs)
     NODE_ADD = 16,      // add to the output slot instead of writing it (river programs)
 };
 
-// Largest numbers of reach and value slots of a river program.
-#define PFS_REACH_SLOTS 24
-#define PFS_VALUE_SLOTS 24
+// Largest number of vectors that a river program holds at once.
+#define PFS_RIVER_SLOTS 64
+#define PFS_NO_SLOT 0xff
 
-// Slots of the flop and turn are vectors in `Params::reach` and `Params::cfv`, one per board.
-// Those of the river are private to the block that walks the river tree.
+// A node of the flop or turn. Slots are vectors in `Params::reach` and `Params::cfv`, one per board.
 struct NodeDesc {
     u64 store;   // first element of board 0 in the strategy and regret arrays
     u32 scale;   // first scale of board 0
@@ -55,10 +53,23 @@ struct NodeDesc {
 
 struct ActDesc {
     u32 kind;  // ACT_*
-    u32 a;     // opponent node: reach slot to write. Own node: first entry of the slot list, or
-               // on the river the value slot
+    u32 a;     // opponent node: reach slot to write. Own node: first entry of the slot list
     u32 b;     // own node: number of entries
     u32 pad;
+};
+
+// A node of the river. Slots are vectors in the shared memory of the block that walks the tree.
+struct RiverOp {
+    u64 store;
+    u32 scale;
+    i32 lock;
+    float af, aw, al, at;
+    u8 acts[PFS_MAX_ACTIONS];  // ACT_* << 6 | slot to write (opponent) or to read (traverser)
+    u8 reach;                  // slot of the opponent's reach
+    u8 cfv;                    // output slot, PFS_NO_SLOT when the node writes none
+    u8 na;
+    u8 flags;
+    u32 pad[3];
 };
 
 // A subtree that begins at a street's first decision (or at an all-in run-out).
@@ -66,7 +77,7 @@ struct LineDesc {
     u32 up_reach;  // reach slot of the chance node, in the parent street
     u32 up_cfv;    // cfv slot of the chance node, in the parent street
     u32 reach;     // reach slot of the root
-    u32 slots;     // cfv slots that add up to the root's values
+    u32 slots;     // cfv slots that add up to the root's values; on the river, the slot of the root
     u32 nslots;
     u32 op0;       // river program: its nodes, in the order in which they run
     u32 nops;
@@ -80,12 +91,13 @@ struct BoardDesc {
 };
 
 struct Params {
-    // Storage. `strat`/`regret` are u16/i16 or f32; the scales are only used by 16-bit storage.
-    u64 strat, regret, sscale, rscale;
+    // Storage: u16 and i16, or f32. 16-bit regrets have a scale per warp. 16-bit strategies are
+    // fractions of the largest sum that a strategy can have, which is the same for every node.
+    u64 strat, regret, rscale;
     // Temporaries of the street being processed and of its parent.
     u64 reach, cfv, up_reach, up_cfv;
     // Descriptors.
-    u64 nodes, acts, slots, lines, boards;
+    u64 nodes, acts, slots, lines, groups, boards;
     // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`).
     u64 cards_own, cards_opp;     // u32: same | c1 << 16 | c2 << 24
     u64 lohi_own;                 // u32: lo | hi << 16
@@ -100,11 +112,12 @@ struct Params {
     u64 lock_index, lock_data;
     u32 node0, n_nodes;           // nodes, or lines, of this launch
     u32 n_boards, up_boards;      // boards of the street and of its parent
-    u32 n_parts;                  // blocks that share the river cards of a line and turn card
+    u32 n_groups, n_parts;        // blocks of a turn board: groups of lines x parts of the cards
     u32 so, sp;                   // hand strides: opponent, traverser
     u32 up_so, up_sp;
     u32 n_cards;                  // cards per parent board in the `back` tables
     u32 player;                   // traverser
-    float alpha, beta, gamma;
+    float alpha, beta;            // discounts of the positive and negative regrets
+    float keep, gain;             // new strategy sum = stored * keep + strategy * gain
     float chance;                 // 1 / number of cards the chance node can deal
 };

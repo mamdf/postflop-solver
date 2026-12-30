@@ -30,6 +30,7 @@ struct TableBuffers {
 struct PassBuffers {
     plan: StreetPass,
     nodes: Buffer,
+    groups: Buffer,
     acts: Buffer,
     slots: Buffer,
     lines: Buffer,
@@ -46,7 +47,12 @@ struct Vectors {
 #[derive(Clone, Copy)]
 enum Mode {
     /// Regret matching and update.
-    Solve { alpha: f32, beta: f32, gamma: f32 },
+    Solve {
+        alpha: f32,
+        beta: f32,
+        keep: f32,
+        gain: f32,
+    },
     /// Values of the average strategy.
     Average,
     /// Values of the best response to the average strategy.
@@ -66,15 +72,17 @@ pub struct GpuSolver {
     tables: Vec<TableBuffers>,
     strat: Buffer,
     regret: Buffer,
-    sscale: Buffer,
     rscale: Buffer,
+    /// Largest sum that a strategy of each player can have by now: that of the hands that always
+    /// took the same action. 16-bit strategies are fractions of it.
+    strat_total: [f64; 2],
     /// Vectors of the flop and turn. A game that begins on the river has a single entry, for the
     /// chance node that comes before it.
     vectors: Vec<Vectors>,
     /// Values of the river blocks, when several share a line and a turn board.
     river_parts: Buffer,
-    /// Blocks per line and turn board, for each traverser.
-    num_parts: [usize; 2],
+    /// Blocks per turn board, for each traverser.
+    split: [Split; 2],
     /// Lock rows of each street.
     locks: Vec<Buffer>,
     root_reach: [Buffer; 2],
@@ -88,13 +96,38 @@ const FORWARD: usize = 0;
 const BACKWARD: usize = 1;
 const RIVER: usize = 2;
 
+/// How the river of a turn board is shared by several blocks.
+#[derive(Default)]
+struct Split {
+    /// First line of each group, and the end.
+    groups: Vec<u32>,
+    /// Parts of the river cards.
+    parts: usize,
+}
+
+impl Split {
+    fn new(pass: &mut StreetPass, blocks: usize, cards: usize) -> Self {
+        let lines = pass.lines.len();
+        // The lines of a group share the tables of a board, and the cards of a part share the sum
+        // of their values.
+        let groups = (blocks as f64 * lines as f64 / cards as f64).sqrt() * 0.5;
+        let groups = pass.group_lines((groups.ceil() as usize).clamp(1, lines));
+        let parts = blocks.div_ceil(groups.len() - 1).clamp(1, cards);
+        Self { groups, parts }
+    }
+
+    fn blocks(&self) -> usize {
+        (self.groups.len() - 1) * self.parts
+    }
+}
+
 /// The node lists and sizes of a game, before anything is allocated.
 struct Layout {
     tree: Tree,
     passes: [Vec<StreetPass>; 2],
     /// Elements of the reach and value buffers of each street.
     vectors: Vec<[usize; 2]>,
-    num_parts: [usize; 2],
+    split: [Split; 2],
     river_parts: usize,
     compressed: bool,
     bytes: u64,
@@ -124,7 +157,8 @@ impl Layout {
 
         let river = tree.streets.len() - 1;
         let mut vectors = vec![[0; 2]; river.max(1)];
-        let (mut num_parts, mut river_parts) = ([1; 2], 0);
+        let mut split = [Split::default(), Split::default()];
+        let mut river_parts = 0;
         for own in 0..2 {
             let streets = &tree.streets;
             let [so, sp] = [own ^ 1, own].map(|p| move |i: usize| streets[i].tables.stride[p]);
@@ -139,22 +173,23 @@ impl Layout {
             }
             let tables = &tree.streets[river].tables;
             let parents = tables.first_child.len() - 1;
-            let blocks = passes[own][river].lines.len() * parents;
             let children = tables.first_child.windows(2).map(|w| w[1] - w[0]).max();
-            num_parts[own] = config
-                .river_blocks
-                .div_ceil(blocks)
-                .clamp(1, children.unwrap_or(1) as usize);
-            if num_parts[own] > 1 {
+            let pass = &mut passes[own][river];
+            split[own] = Split::new(
+                pass,
+                config.river_blocks.div_ceil(parents),
+                children.unwrap_or(1) as usize,
+            );
+            if split[own].parts > 1 {
                 let up = sp(river.saturating_sub(1));
-                river_parts = river_parts.max(blocks * num_parts[own] * up);
+                river_parts = river_parts.max(pass.lines.len() * parents * split[own].parts * up);
             }
         }
 
         let element = if compressed { 2 } else { 4 };
         let mut bytes = 2 * element * tree.num_elements;
         if compressed {
-            bytes += 2 * 4 * tree.num_scales;
+            bytes += 4 * tree.num_scales;
         }
         bytes += 4 * (vectors.iter().flatten().sum::<usize>() + river_parts) as u64;
         for (i, street) in tree.streets.iter().enumerate() {
@@ -166,7 +201,7 @@ impl Layout {
             tree,
             passes,
             vectors,
-            num_parts,
+            split,
             river_parts,
             compressed,
             bytes,
@@ -203,7 +238,7 @@ impl GpuSolver {
             tree,
             passes,
             vectors: sizes,
-            num_parts,
+            split,
             river_parts,
             compressed,
             bytes,
@@ -223,7 +258,6 @@ impl GpuSolver {
         };
         let strat = d.alloc_zeroed(storage)?;
         let regret = d.alloc_zeroed(storage)?;
-        let sscale = d.alloc_zeroed(scales)?;
         let rscale = d.alloc_zeroed(scales)?;
 
         let mut vectors = Vec::new();
@@ -254,7 +288,16 @@ impl GpuSolver {
                     index.extend_from_slice(&lock_rows[i][id]);
                 }
                 uploaded[own].push(PassBuffers {
-                    nodes: d.upload_new(&plan.nodes)?,
+                    nodes: if plan.ops.is_empty() {
+                        d.upload_new(&plan.nodes)?
+                    } else {
+                        d.upload_new(&plan.ops)?
+                    },
+                    groups: d.upload_new(if plan.ops.is_empty() {
+                        &[]
+                    } else {
+                        &split[own].groups
+                    })?,
                     acts: d.upload_new(&plan.acts)?,
                     slots: d.upload_new(&plan.slots)?,
                     lines: d.upload_new(&plan.lines)?,
@@ -286,11 +329,11 @@ impl GpuSolver {
             tables,
             strat,
             regret,
-            sscale,
             rscale,
+            strat_total: [0.0; 2],
             vectors,
             river_parts,
-            num_parts,
+            split,
             locks,
             root_reach,
             root_weights,
@@ -327,10 +370,19 @@ impl GpuSolver {
         current_iteration: u32,
     ) -> Result<(), GpuError> {
         let params = DiscountParams::new(current_iteration);
+        let before = params.gamma_t as f64 * self.strat_total[player];
+        let after = before + 1.0;
+        let (keep, gain) = if self.compressed {
+            ((before / after) as f32, (u16::MAX as f64 / after) as f32)
+        } else {
+            (params.gamma_t, 1.0)
+        };
+        self.strat_total[player] = after;
         let mode = Mode::Solve {
             alpha: params.alpha_t,
             beta: params.beta_t,
-            gamma: params.gamma_t,
+            keep,
+            gain,
         };
         self.traverse(player, mode)
     }
@@ -425,7 +477,7 @@ impl GpuSolver {
                 params: &params,
                 blocks: level.num_nodes as usize * tables.boards.len(),
                 threads: threads_for(so.max(sp)),
-                shared: shared_bytes(so, so),
+                shared: shared_bytes(so, so, 0),
             })?;
         }
         Ok(())
@@ -452,24 +504,31 @@ impl GpuSolver {
 
     fn river(&self, own: usize, i: usize, mode: Mode) -> Result<(), GpuError> {
         let mut params = self.params(own, i, mode);
-        let lines = self.passes[own][i].plan.lines.len();
+        let plan = &self.passes[own][i].plan;
+        let lines = plan.lines.len();
+        let general = params.alpha == 0.0 || !plan.locked.is_empty();
         params.n_nodes = lines as u32;
-        params.n_parts = self.num_parts[own] as u32;
-        let blocks = lines * params.up_boards as usize;
+        let split = &self.split[own];
+        params.n_groups = split.groups.len() as u32 - 1;
+        params.n_parts = split.parts as u32;
         let up = params.up_so.max(params.up_sp) as usize;
         let longest = (params.so.max(params.sp) as usize).max(up);
         self.launch(&Launch {
-            kernel: self.kernel_of(mode, RIVER),
+            kernel: match self.kernel_of(mode, RIVER) {
+                Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
+                Kernel::RiverSolveF32 if general => Kernel::RiverGeneralF32,
+                kernel => kernel,
+            },
             params: &params,
-            blocks: blocks * self.num_parts[own],
+            blocks: split.blocks() * params.up_boards as usize,
             threads: threads_for(longest),
-            shared: shared_bytes(params.so as usize, longest),
+            shared: shared_bytes(params.so as usize, longest, plan.river_slots),
         })?;
-        if self.num_parts[own] > 1 {
+        if split.parts > 1 {
             self.launch(&Launch {
                 kernel: Kernel::RiverSum,
                 params: &params,
-                blocks,
+                blocks: lines * params.up_boards as usize,
                 threads: threads_for(params.up_sp as usize),
                 shared: 0,
             })?;
@@ -537,12 +596,12 @@ impl GpuSolver {
         let mut p = Params {
             strat: self.strat.ptr(),
             regret: self.regret.ptr(),
-            sscale: self.sscale.ptr(),
             rscale: self.rscale.ptr(),
             nodes: pass.nodes.ptr(),
             acts: pass.acts.ptr(),
             slots: pass.slots.ptr(),
             lines: pass.lines.ptr(),
+            groups: pass.groups.ptr(),
             boards: t.boards.ptr(),
             cards_own: t.cards[own].ptr(),
             cards_opp: t.cards[opp].ptr(),
@@ -579,8 +638,14 @@ impl GpuSolver {
             p.up_so = boards.stride[opp] as u32;
             p.up_sp = boards.stride[own] as u32;
         }
-        if let Mode::Solve { alpha, beta, gamma } = mode {
-            (p.alpha, p.beta, p.gamma) = (alpha, beta, gamma);
+        if let Mode::Solve {
+            alpha,
+            beta,
+            keep,
+            gain,
+        } = mode
+        {
+            (p.alpha, p.beta, p.keep, p.gain) = (alpha, beta, keep, gain);
         }
         p
     }
@@ -589,6 +654,18 @@ impl GpuSolver {
     /// [`write_back`](Self::write_back) stored with its regrets.
     pub fn load_state(&mut self, game: &PostFlopGame) -> Result<(), GpuError> {
         self.check_storage(game)?;
+        if self.compressed {
+            self.strat_total = [0.0; 2];
+            for node in self.streets.iter().flat_map(|street| &street.nodes) {
+                if let Kind::Action { player, .. } = node.kind {
+                    let total = &mut self.strat_total[player];
+                    for &i in &node.arena {
+                        let scale = game.node_arena[i as usize].lock().strategy_scale();
+                        *total = total.max(scale as f64);
+                    }
+                }
+            }
+        }
         for street in &self.streets {
             for node in &street.nodes {
                 let Kind::Action { player, children } = &node.kind else {
@@ -597,9 +674,18 @@ impl GpuSolver {
                 let row = self.rows(street, node, *player, children.len());
                 let arena = |board: usize| game.node_arena[node.arena[board] as usize].lock();
                 if self.compressed {
-                    row.load(&self.strat, |b| arena(b).strategy_compressed().to_vec())?;
+                    let total = self.strat_total[*player] as f32;
+                    row.load(&self.strat, |b| {
+                        let node = arena(b);
+                        let ratio = if total > 0.0 {
+                            node.strategy_scale() / total
+                        } else {
+                            0.0
+                        };
+                        let values = node.strategy_compressed().iter();
+                        values.map(|&x| (x as f32 * ratio + 0.5) as u16).collect()
+                    })?;
                     row.load(&self.regret, |b| arena(b).regrets_compressed().to_vec())?;
-                    row.load_scale(&self.sscale, |b| arena(b).strategy_scale())?;
                     row.load_scale(&self.rscale, |b| arena(b).regret_scale())?;
                 } else {
                     row.load(&self.strat, |b| arena(b).strategy().to_vec())?;
@@ -652,37 +738,28 @@ impl GpuSolver {
                 };
                 let row = self.rows(street, node, *player, children.len());
                 if self.compressed {
-                    row.copy(
-                        &self.strat,
-                        &self.sscale,
-                        u16::MAX as f32,
-                        |board, q, scale| {
-                            let mut node = game.node_arena[node.arena[board] as usize].lock();
-                            put(node.strategy_compressed_mut(), q, |x: u16| x);
-                            node.set_strategy_scale(scale);
-                        },
-                    )?;
-                    if include_regrets {
-                        row.copy(
-                            &self.regret,
-                            &self.rscale,
-                            i16::MAX as f32,
-                            |board, q, scale| {
-                                let mut node = game.node_arena[node.arena[board] as usize].lock();
-                                put(node.regrets_compressed_mut(), q, |x: i16| x);
-                                node.set_regret_scale(scale);
-                            },
-                        )?;
-                    }
-                } else {
-                    row.copy_f32(&self.strat, |board, values| {
+                    let scale = self.strat_total[*player] as f32;
+                    row.copy(&self.strat, |board, values| {
                         let mut node = game.node_arena[node.arena[board] as usize].lock();
-                        put(node.strategy_mut(), values, |x| x);
+                        put(node.strategy_compressed_mut(), values);
+                        node.set_strategy_scale(scale);
                     })?;
                     if include_regrets {
-                        row.copy_f32(&self.regret, |board, values| {
+                        row.copy_regrets(|board, values, scale| {
                             let mut node = game.node_arena[node.arena[board] as usize].lock();
-                            put(node.regrets_mut(), values, |x| x);
+                            put(node.regrets_compressed_mut(), values);
+                            node.set_regret_scale(scale);
+                        })?;
+                    }
+                } else {
+                    row.copy(&self.strat, |board, values| {
+                        let mut node = game.node_arena[node.arena[board] as usize].lock();
+                        put(node.strategy_mut(), values);
+                    })?;
+                    if include_regrets {
+                        row.copy(&self.regret, |board, values| {
+                            let mut node = game.node_arena[node.arena[board] as usize].lock();
+                            put(node.regrets_mut(), values);
                         })?;
                     }
                 }
@@ -706,10 +783,10 @@ fn into_par_chunks<T>(data: &mut [T], size: usize) -> impl Iterator<Item = (usiz
 }
 
 /// Writes `(hand index, value)` pairs over a zeroed row.
-fn put<T: Copy + Default, U: Copy>(dst: &mut [T], src: &[(u32, U)], f: impl Fn(U) -> T) {
+fn put<T: Copy + Default>(dst: &mut [T], src: &[(u32, T)]) {
     dst.fill(T::default());
     for &(i, x) in src {
-        dst[i as usize] = f(x);
+        dst[i as usize] = x;
     }
 }
 
@@ -720,29 +797,6 @@ struct Rows<'a> {
     node: &'a TreeNode,
     player: usize,
     na: usize,
-}
-
-trait Quantized: Pod + Default {
-    fn to_f32(self) -> f32;
-    fn from_f32(x: f32) -> Self;
-}
-
-impl Quantized for u16 {
-    fn to_f32(self) -> f32 {
-        self as f32
-    }
-    fn from_f32(x: f32) -> Self {
-        x.round() as u16
-    }
-}
-
-impl Quantized for i16 {
-    fn to_f32(self) -> f32 {
-        self as f32
-    }
-    fn from_f32(x: f32) -> Self {
-        x.round() as i16
-    }
 }
 
 impl Rows<'_> {
@@ -785,71 +839,69 @@ impl Rows<'_> {
             .upload(scales, self.node.scale as usize, &data)
     }
 
-    /// Hands `f` the 16-bit values of each board with a single scale per node.
-    fn copy<T: Quantized>(
+    /// Hands `f` the 16-bit regrets of each board, which have a scale per chunk, with a single one.
+    fn copy_regrets(
         &self,
-        values: &Buffer,
-        scales: &Buffer,
-        limit: f32,
-        f: impl Fn(usize, &[(u32, T)], f32) + Sync + Send,
+        f: impl Fn(usize, &[(u32, i16)], f32) + Sync + Send,
     ) -> Result<(), GpuError> {
-        let (na, stride) = (self.na, self.stride());
-        let boards = self.node.arena.len();
+        let (stride, solver) = (self.stride(), self.solver);
         let nc = chunks(stride);
-        let mut data = vec![T::default(); boards * na * stride];
-        let mut scale = vec![0f32; boards * nc];
-        let device = &self.solver.device;
-        device.download(values, self.node.store as usize, &mut data)?;
-        device.download(scales, self.node.scale as usize, &mut scale)?;
-        let hands = self.solver.hands(self.player);
-        into_par_iter(0..boards).for_each(|b| {
-            let order = self.order(b);
+        let mut scale = vec![0f32; self.node.arena.len() * nc];
+        solver
+            .device
+            .download(&solver.rscale, self.node.scale as usize, &mut scale)?;
+        let limit = i16::MAX as f32;
+        self.each_board(&solver.regret, |b, row: &[i16]| {
             let scale = &scale[b * nc..(b + 1) * nc];
             let whole = scale.iter().fold(0.0, |a, &x| f32::max(a, x));
             let ratio: Vec<f32> = scale
                 .iter()
                 .map(|x| if whole > 0.0 { x / whole } else { 0.0 })
                 .collect();
-            let mut out = Vec::with_capacity(na * order.len());
-            for a in 0..na {
-                let row = &data[(b * na + a) * stride..];
-                for (i, &h) in order.iter().enumerate() {
-                    let x = (row[i].to_f32() * ratio[i / CHUNK]).clamp(-limit, limit);
-                    out.push(((a * hands) as u32 + h as u32, T::from_f32(x)));
-                }
-            }
-            f(b, &out, whole);
-        });
-        Ok(())
+            let values = self.in_arena(b, |i| {
+                let x = row[i] as f32 * ratio[i % stride / CHUNK];
+                x.clamp(-limit, limit).round() as i16
+            });
+            f(b, &values, whole);
+        })
     }
 
-    fn copy_f32(
+    /// Hands `f` the values of each board, with their positions in the arrays of the CPU.
+    fn copy<T: Pod + Default>(
         &self,
         values: &Buffer,
-        f: impl Fn(usize, &[(u32, f32)]) + Sync + Send,
+        f: impl Fn(usize, &[(u32, T)]) + Sync + Send,
     ) -> Result<(), GpuError> {
-        let (na, stride) = (self.na, self.stride());
+        self.each_board(values, |b, row: &[T]| f(b, &self.in_arena(b, |i| row[i])))
+    }
+
+    fn each_board<T: Pod + Default>(
+        &self,
+        values: &Buffer,
+        f: impl Fn(usize, &[T]) + Sync + Send,
+    ) -> Result<(), GpuError> {
+        let row = self.na * self.stride();
         let boards = self.node.arena.len();
-        let mut data = vec![0f32; boards * na * stride];
+        let mut data = vec![T::default(); boards * row];
         self.solver
             .device
             .download(values, self.node.store as usize, &mut data)?;
-        let hands = self.solver.hands(self.player);
-        into_par_iter(0..boards).for_each(|b| {
-            let order = self.order(b);
-            let mut out = Vec::with_capacity(na * order.len());
-            for a in 0..na {
-                let row = &data[(b * na + a) * stride..];
-                out.extend(
-                    order
-                        .iter()
-                        .zip(row)
-                        .map(|(&h, &x)| ((a * hands) as u32 + h as u32, x)),
-                );
-            }
-            f(b, &out);
-        });
+        into_par_iter(0..boards).for_each(|b| f(b, &data[b * row..(b + 1) * row]));
         Ok(())
+    }
+
+    /// Pairs the position of each valid hand and action in the arrays of the CPU with `value`, which
+    /// gets its position in a row of the GPU.
+    fn in_arena<T>(&self, board: usize, value: impl Fn(usize) -> T) -> Vec<(u32, T)> {
+        let (stride, order) = (self.stride(), self.order(board));
+        let hands = self.solver.hands(self.player);
+        let mut out = Vec::with_capacity(self.na * order.len());
+        for a in 0..self.na {
+            for (i, &h) in order.iter().enumerate() {
+                out.push(((a * hands) as u32 + h as u32, value(a * stride + i)));
+            }
+        }
+        out
     }
 }
 
