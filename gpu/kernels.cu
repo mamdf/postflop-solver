@@ -917,17 +917,45 @@ FN void river_parts(const Params& p, u32 block, u32 threads, u32*) {
 // All-ins that wait for the river card: a product of the reach by a table with the number of cards
 // that win and lose for each pair of hands.
 
-FN u32 equity_stride(const Params& p) { return (p.up_so + 7) & ~7u; }
+// When what a hand wins is what it can lose, the difference of the cards is enough and takes a byte.
+// Otherwise a pair of hands takes two: the cards that win and the cards that lose, with the high bit
+// set if the hands can meet.
+template <bool DIFF>
+struct Equity {
+    static constexpr u32 BITS = DIFF ? 8 : 16, LOAD = 128 / BITS;  // pairs of hands in 16 bytes
+    u32 stride;                                                    // hands of the opponent
+    METHOD Equity(const Params& p) : stride((p.up_so + 15) & ~15u) {}
+    // Words of the traverser's hand `h` from the opponent's `o`, a multiple of `LOAD`. A warp reads
+    // consecutive words: the rows of 32 hands are interleaved.
+    METHOD u32* at(const Params& p, u32 pb, u32 h, u32 o) const {
+        const u32 rows = (p.up_sp + 31) & ~31u;
+        const u64 first = (u64)(pb * rows + h / 32 * 32) * (stride / LOAD);
+        return mptr<u32>(p.equity) + 4 * (first + o / LOAD * 32 + h % 32);
+    }
+};
 
 // Builds the table, once per solve.
+template <bool DIFF>
 FN void equity_table(const Params& p, u32 block, u32 threads, u32* mem) {
-    const u32 usp = p.up_sp, uso = p.up_so, stride = equity_stride(p), nc = p.n_cards;
+    typedef Equity<DIFF> Table;
+    const Table table(p);
+    const u32 usp = p.up_sp, uso = p.up_so, stride = table.stride, nc = p.n_cards;
     const u32 chunks = (usp + threads - 1) / threads;
     const u32 pb = block / chunks, h0 = block % chunks * threads;
     u16* const opp = reinterpret_cast<u16*>(mem);
-    auto row = [&](u32 t) {
-        return mptr<u32>(p.equity) + ((u64)pb * usp + h0 + t) * (stride / 2);
+    // Changes the words of the thread's hand, given the first hand of the opponent of each.
+    auto update = [&](u32 h, auto f) {
+        for (u32 o = 0; o < stride; o += Table::LOAD) {
+            u32* const to = table.at(p, pb, h, o);
+            u4 x = load_u4(to);
+            for (u32 i = 0; i < 4; i++) x.v[i] = f(x.v[i], o + i * (Table::LOAD / 4));
+            store_u4(to, x);
+        }
     };
+    PAR(t) {
+        // Bytes that are never negative while they add up.
+        if (DIFF && h0 + t < usp) update(h0 + t, [&](u32, u32) { return 0x40404040u; });
+    }
     for (u32 j = 0; j < nc; j++) {
         const u32 child = ptr<u32>(p.back_board)[(u64)pb * nc + j];
         if (child == PFS_NONE) continue;
@@ -942,49 +970,47 @@ FN void equity_table(const Params& p, u32 block, u32 threads, u32* mem) {
             const u32 at = h < usp ? ptr<u16>(p.back)[((u64)pb * nc + j) * usp + h] : 4 * p.sp;
             if (at != 4 * p.sp) {
                 const u32 lohi = ptr<u32>(p.lohi_own)[(u64)tab * p.sp + at / 4];
-                u32* const to = row(t);
-                for (u32 o = 0; o < stride; o += 8) {
-                    u4 x = load_u4(to + o / 2);
-                    for (u32 i = 0; i < 8; i++) {
+                update(h, [&](u32 x, u32 o) {
+                    for (u32 i = 0; i < 32 / Table::BITS; i++) {
                         const u32 q = opp[o + i];
                         const u32 win = q < lo16(lohi), lose = q >= hi16(lohi) && q < 4 * p.so;
-                        x.v[i / 2] += (win | lose << 8) << (16 * (i & 1));
+                        x += (DIFF ? win - lose : win | lose << 8) << (Table::BITS * i);
                     }
-                    store_u4(to + o / 2, x);
-                }
+                    return x;
+                });
             }
         }
         SYNC;
     }
     // Hands that share a card never meet.
-    const u32 tab = pb;
     PAR(t) {
         const u32 h = h0 + t;
         if (h < usp) {
-            const u32 mine = ptr<u32>(p.up_cards_own)[(u64)tab * usp + h];
-            u32* const to = row(t);
-            for (u32 o = 0; o < uso; o += 2) {
-                u32 x = to[o / 2];
-                for (u32 i = 0; i < 2; i++) {
-                    const u32 c = ptr<u32>(p.up_cards_opp)[(u64)tab * uso + o + i];
+            const u32 mine = ptr<u32>(p.up_cards_own)[(u64)pb * usp + h];
+            update(h, [&](u32 x, u32 o) {
+                for (u32 i = 0; i < 32 / Table::BITS; i++) {
+                    const u32 to = Table::BITS * i, mask = (DIFF ? 0xffu : 0xffffu) << to;
+                    const u32 c = o + i < uso ? ptr<u32>(p.up_cards_opp)[(u64)pb * uso + o + i] : mine;
                     const bool meet = lo16(c) != lo16(mine) && lo16(c) != hi16(mine) &&
                                       hi16(c) != lo16(mine) && hi16(c) != hi16(mine);
-                    x = meet ? x | 0x8000u << (16 * i) : x & ~(0xffffu << (16 * i));
+                    if (!meet) x = (x & ~mask) | (DIFF ? 0x40u << to : 0);
+                    else if (!DIFF) x |= 0x8000u << to;
                 }
-                to[o / 2] = x;
-            }
+                return DIFF ? ((x | 0x80808080u) - 0x40404040u) ^ 0x80808080u : x;
+            });
         }
     }
 }
 
 enum { RUN_SYMMETRIC = 0, RUN_NO_TIE = 1, RUN_TIE = 2 };
 
-// Values of a group of lines for some hands of the traverser, one per thread. What a hand wins is
-// what it can lose in the symmetric case, so the difference of the cards is enough.
+// Values of a group of lines for some hands of the traverser, one per thread.
 template <int KIND>
 FN void runout(const Params& p, u32 block, u32 threads, u32* mem) {
     constexpr u32 L = PFS_RUN_LINES;
-    const u32 usp = p.up_sp, uso = p.up_so, stride = equity_stride(p);
+    typedef Equity<KIND == RUN_SYMMETRIC> Table;
+    const Table table(p);
+    const u32 usp = p.up_sp, uso = p.up_so, stride = table.stride;
     const u32 chunks = (usp + threads - 1) / threads, per_board = p.n_groups * chunks;
     const u32 pb = block / per_board, group = block % per_board / chunks;
     const u32 h0 = block % chunks * threads;
@@ -1003,19 +1029,17 @@ FN void runout(const Params& p, u32 block, u32 threads, u32* mem) {
     PAR(t) {
         const u32 h = h0 + t;
         if (h < usp) {
-            const u32* from = ptr<u32>(p.equity) + ((u64)pb * usp + h) * (stride / 2);
             float win[L], lose[L], meet[L];
             UNROLL_ALL
             for (u32 l = 0; l < L; l++) win[l] = lose[l] = meet[l] = 0.f;
-            for (u32 o = 0; o < stride; o += 8) {
-                const u4 cards = load_u4(from + o / 2);
+            for (u32 o = 0; o < stride; o += Table::LOAD) {
+                const u4 cards = load_u4(table.at(p, pb, h, o));
                 UNROLL_ALL
-                for (u32 i = 0; i < 8; i++) {
-                    const u32 c = cards.v[i / 2] >> (16 * (i & 1));
-                    const u32 w = c & 0xff, x = (c >> 8) & 0x7f;
+                for (u32 i = 0; i < Table::LOAD; i++) {
+                    const u32 c = cards.v[i * Table::BITS / 32] >> (i * Table::BITS % 32);
                     const f4 r0 = load_f4(reach + (o + i) * L), r1 = load_f4(reach + (o + i) * L + 4);
-                    const float a = KIND == RUN_SYMMETRIC ? (float)((i32)w - (i32)x) : (float)w;
-                    const float b = (float)x, m = (float)((c >> 15) & 1);
+                    const float a = KIND == RUN_SYMMETRIC ? (float)(signed char)c : (float)(u8)c;
+                    const float b = (float)((c >> 8) & 0x7f), m = (float)((c >> 15) & 1);
                     UNROLL_ALL
                     for (u32 l = 0; l < 4; l++) {
                         win[l] = fma_(a, r0.v[l], win[l]);
@@ -1115,7 +1139,8 @@ FN void chance_backward(const Params& p, u32 block, u32 threads, u32* mem) {
 KERNEL(chance_fwd, (chance_forward))
 KERNEL(chance_bwd, (chance_backward))
 KERNEL(river_sum, (river_parts))
-KERNEL(equity, (equity_table))
+KERNEL(equity, (equity_table<false>))
+KERNEL(equity_diff, (equity_table<true>))
 KERNEL(runout_symmetric, (runout<RUN_SYMMETRIC>))
 KERNEL(runout_no_tie, (runout<RUN_NO_TIE>))
 KERNEL(runout_tie, (runout<RUN_TIE>))
@@ -1140,12 +1165,11 @@ KERNEL(river_best_f32, (river<true, M_BEST, true>))
 #ifndef __CUDACC__
 typedef void (*HostKernel)(const Params&, u32, u32, u32*);
 static const HostKernel HOST_KERNELS[] = {
-    chance_fwd,        chance_bwd,        river_sum,     equity,        runout_symmetric,
-    runout_no_tie,     runout_tie,        fwd_i16,       fwd_f32,
-    fwd_avg_i16,       fwd_avg_f32,       own_solve_i16, own_solve_f32, own_ev_i16,
-    own_ev_f32,        own_best,          river_solve_i16, river_solve_f32,
-    river_general_i16, river_general_f32, river_ev_i16,  river_ev_f32,
-    river_best_i16,    river_best_f32,
+    chance_fwd,        chance_bwd,        river_sum,         equity,          equity_diff,
+    runout_symmetric,  runout_no_tie,     runout_tie,        fwd_i16,         fwd_f32,
+    fwd_avg_i16,       fwd_avg_f32,       own_solve_i16,     own_solve_f32,   own_ev_i16,
+    own_ev_f32,        own_best,          river_solve_i16,   river_solve_f32, river_general_i16,
+    river_general_f32, river_ev_i16,      river_ev_f32,      river_best_i16,  river_best_f32,
 };
 extern "C" void pfs_host_block(u32 kernel, const Params* p, u32 block, u32 threads, u32* shared) {
     HOST_KERNELS[kernel](*p, block, threads, shared);

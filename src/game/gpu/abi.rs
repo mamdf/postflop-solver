@@ -129,6 +129,17 @@ pub(super) struct RunDesc {
 }
 
 impl RunDesc {
+    /// Kernel for some lines, the simplest that covers them all.
+    pub fn kernel(runs: &[RunDesc]) -> Kernel {
+        if runs.iter().any(|run| run.tie != 0.0) {
+            Kernel::RunoutTie
+        } else if runs.iter().any(|run| run.win != -run.lose) {
+            Kernel::RunoutNoTie
+        } else {
+            Kernel::RunoutSymmetric
+        }
+    }
+
     /// Fills a group.
     pub const NONE: Self = Self {
         up_reach: NONE,
@@ -222,6 +233,7 @@ kernels! {
     ChanceBwd = "chance_bwd",
     RiverSum = "river_sum",
     Equity = "equity",
+    EquityDiff = "equity_diff",
     RunoutSymmetric = "runout_symmetric",
     RunoutNoTie = "runout_no_tie",
     RunoutTie = "runout_tie",

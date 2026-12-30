@@ -208,8 +208,12 @@ impl Layout {
         if river > 0 && !passes[0][river].runs.is_empty() {
             let up = &tree.streets[river - 1].tables;
             for (own, bytes) in equity.iter_mut().enumerate() {
-                let row = up.stride[own ^ 1].next_multiple_of(8);
-                *bytes = 2 * up.boards.len() * up.stride[own] * row;
+                // `struct Equity` in `kernels.cu`.
+                let row = up.stride[own ^ 1].next_multiple_of(16);
+                let symmetric =
+                    RunDesc::kernel(&passes[own][river].runs) == Kernel::RunoutSymmetric;
+                let pair = if symmetric { 1 } else { 2 };
+                *bytes = pair * up.boards.len() * up.stride[own].next_multiple_of(32) * row;
             }
         }
 
@@ -413,9 +417,13 @@ impl GpuSolver {
             }
             let params = self.params(own, river, Mode::Average);
             let threads = 128;
-            let row = (params.up_so as usize).next_multiple_of(8);
+            let row = (params.up_so as usize).next_multiple_of(16);
+            let kernel = match RunDesc::kernel(&self.passes[own][river].plan.runs) {
+                Kernel::RunoutSymmetric => Kernel::EquityDiff,
+                _ => Kernel::Equity,
+            };
             self.launch(&Launch {
-                kernel: Kernel::Equity,
+                kernel,
                 params: &params,
                 blocks: params.up_boards as usize * (params.up_sp as usize).div_ceil(threads),
                 threads,
@@ -634,18 +642,11 @@ impl GpuSolver {
     /// All-ins that wait for the river.
     fn runouts(&self, mut params: Params, runs: &[RunDesc]) -> Result<(), GpuError> {
         params.n_groups = (runs.len() / RUN_LINES) as u32;
-        let kernel = if runs.iter().any(|run| run.tie != 0.0) {
-            Kernel::RunoutTie
-        } else if runs.iter().any(|run| run.win != -run.lose) {
-            Kernel::RunoutNoTie
-        } else {
-            Kernel::RunoutSymmetric
-        };
         let hands = params.up_sp as usize;
         let threads = hands.next_multiple_of(32).min(512);
-        let row = (params.up_so as usize).next_multiple_of(8);
+        let row = (params.up_so as usize).next_multiple_of(16);
         self.launch(&Launch {
-            kernel,
+            kernel: RunDesc::kernel(runs),
             params: &params,
             blocks: params.up_boards as usize * params.n_groups as usize * hands.div_ceil(threads),
             threads,
