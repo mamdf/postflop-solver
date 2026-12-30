@@ -150,6 +150,8 @@ fn main() {
         }
     }
     config.compression = compressed;
+    // So that only the first game opens the GPU.
+    set_gpu_idle_time(std::time::Duration::from_secs(60));
     match gpu_info(&config) {
         Ok(gpu) => println!(
             "{}: {:.1} of {:.1} GiB free",
@@ -184,7 +186,7 @@ fn main() {
             }
         };
         println!(
-            "  GPU: {:.2} GiB of VRAM, ready in {:.2} s",
+            "  GPU: {:.2} GiB of VRAM, ready in {:.3} s",
             solver.vram_bytes() as f64 / (1u64 << 30) as f64,
             start.elapsed().as_secs_f64()
         );
@@ -228,32 +230,36 @@ fn main() {
         let start = Instant::now();
         solver.write_back(&mut game, false).unwrap();
         println!(
-            "  GPU: strategy copied back in {:.2} s",
+            "  GPU: strategy copied back in {:.3} s",
             start.elapsed().as_secs_f64()
         );
-        if cpu_iterations == 0 {
-            continue;
+        if cpu_iterations > 0 {
+            let on_cpu = compute_exploitability(&game);
+            println!(
+                "  CPU: exploitability of the GPU strategy: {:.4}% of the pot",
+                on_cpu / spot.pot as f32 * 100.0
+            );
+            let start = Instant::now();
+            for t in 0..cpu_iterations {
+                solve_step(&game, t);
+            }
+            let cpu_ms = start.elapsed().as_secs_f64() * 1e3 / cpu_iterations as f64;
+            println!(
+                "  CPU: {cpu_ms:.3} ms per iteration; the GPU is {:.1}x faster",
+                cpu_ms / gpu_ms
+            );
+            println!(
+                "  CPU: exploitability after {cpu_iterations}: {:.4}% of the pot",
+                compute_exploitability(&game) / spot.pot as f32 * 100.0
+            );
+            let ev = compute_current_ev(&game);
+            println!("  CPU: EV of the first player: {:.4}", ev[0]);
         }
-
-        let on_cpu = compute_exploitability(&game);
-        println!(
-            "  CPU: exploitability of the GPU strategy: {:.4}% of the pot",
-            on_cpu / spot.pot as f32 * 100.0
-        );
         let start = Instant::now();
-        for t in 0..cpu_iterations {
-            solve_step(&game, t);
-        }
-        let cpu_ms = start.elapsed().as_secs_f64() * 1e3 / cpu_iterations as f64;
+        solver.finalize(&mut game).unwrap();
         println!(
-            "  CPU: {cpu_ms:.3} ms per iteration; the GPU is {:.1}x faster",
-            cpu_ms / gpu_ms
+            "  GPU: strategy and values stored in {:.3} s",
+            start.elapsed().as_secs_f64()
         );
-        println!(
-            "  CPU: exploitability after {cpu_iterations}: {:.4}% of the pot",
-            compute_exploitability(&game) / spot.pot as f32 * 100.0
-        );
-        let ev = compute_current_ev(&game);
-        println!("  CPU: EV of the first player: {:.4}", ev[0]);
     }
 }

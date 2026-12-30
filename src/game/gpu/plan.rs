@@ -9,6 +9,10 @@ use super::tables::*;
 use super::*;
 use crate::action_tree::*;
 use crate::interface::*;
+use crate::utility::into_par_iter;
+
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
 
 pub(super) enum Kind {
     Action { player: usize, children: Vec<usize> },
@@ -53,12 +57,10 @@ pub(super) fn chunks(stride: usize) -> usize {
 }
 
 impl Line {
-    /// Reach and value slots of the chance node, given those of the parent street. A game that
+    /// Reach and value slots of the chance node, given the pass of the parent street. A game that
     /// begins on the river has a chance node of its own, with one slot of each.
-    fn up(&self, up: Option<(&[u32], &[u32])>) -> (u32, u32) {
-        up.map_or((0, 0), |(reach, cfv)| {
-            (reach[self.parent], cfv[self.parent])
-        })
+    fn up(&self, up: Option<&StreetPass>) -> (u32, u32) {
+        up.map_or((0, 0), |up| (up.reach[self.parent], up.cfv[self.parent]))
     }
 }
 
@@ -71,16 +73,17 @@ impl Tree {
         };
         let mut roots = vec![(usize::MAX, vec![0u32])];
         for tables in build_streets(game) {
+            // The arena takes hundreds of MiB: reading it is what takes time.
+            let line = |i: usize| LineTree::read(game, &tables, roots[i].1.clone());
+            let lines: Vec<_> = into_par_iter(0..roots.len()).map(line).collect();
             let mut street = Street {
                 tables,
                 nodes: Vec::new(),
                 lines: Vec::new(),
             };
             let mut next = Vec::new();
-            for (parent, arena) in roots {
-                let root = street.nodes.len();
-                street.lines.push(Line { root, parent });
-                tree.add_node(game, &mut street, 0, arena, &mut next)?;
+            for ((parent, _), line) in roots.into_iter().zip(lines) {
+                tree.add_line(&mut street, parent, line?, &mut next);
             }
             tree.streets.push(street);
             roots = next;
@@ -91,29 +94,75 @@ impl Tree {
         Ok(tree)
     }
 
+    fn add_line(
+        &mut self,
+        street: &mut Street,
+        parent: usize,
+        line: LineTree,
+        next: &mut Vec<(usize, Vec<u32>)>,
+    ) {
+        let root = street.nodes.len();
+        street.lines.push(Line { root, parent });
+        street.nodes.extend(line.nodes.into_iter().map(|mut node| {
+            node.store += self.num_elements;
+            node.scale += self.num_scales;
+            if let Kind::Action { children, .. } = &mut node.kind {
+                children.iter_mut().for_each(|child| *child += root);
+            }
+            node
+        }));
+        next.extend(line.next.into_iter().map(|(id, arena)| (root + id, arena)));
+        self.num_elements += line.num_elements;
+        self.num_scales += line.num_scales;
+    }
+}
+
+/// The betting tree of one line of a street, with positions from its own beginning.
+#[derive(Default)]
+struct LineTree {
+    nodes: Vec<TreeNode>,
+    /// Chance nodes, with the arena index of what follows on each board of the next street.
+    next: Vec<(usize, Vec<u32>)>,
+    num_elements: u64,
+    num_scales: u64,
+}
+
+impl LineTree {
+    /// `arena`: its first node on each board.
+    fn read(game: &PostFlopGame, tables: &StreetBoards, arena: Vec<u32>) -> Result<Self, GpuError> {
+        let mut line = Self::default();
+        line.add_node(game, tables, 0, arena)?;
+        Ok(line)
+    }
+
     fn add_node(
         &mut self,
         game: &PostFlopGame,
-        street: &mut Street,
+        tables: &StreetBoards,
         depth: usize,
         arena: Vec<u32>,
-        next: &mut Vec<(usize, Vec<u32>)>,
     ) -> Result<usize, GpuError> {
-        let id = street.nodes.len();
+        let id = self.nodes.len();
         let node = game.node_arena[arena[0] as usize].lock();
-        let same = arena.iter().all(|&i| {
+        let mut same = arena.len() == tables.boards.len();
+        let mut locked = false;
+        // First child on each board, and how many there are.
+        let mut children = Vec::with_capacity(arena.len());
+        for &i in &arena {
             let other = game.node_arena[i as usize].lock();
-            other.player == node.player
+            same &= other.player == node.player
                 && other.amount == node.amount
-                && (node.is_chance() || other.num_children == node.num_children)
-        });
-        if !same || arena.len() != street.tables.boards.len() {
+                && (node.is_chance() || other.num_children == node.num_children);
+            locked |= other.is_locked;
+            children.push((i + other.children_offset, other.num_children as u32));
+        }
+        if !same {
             // `PostFlopGame::remove_lines` can remove a line on some turn or river cards only.
             return Err(GpuError::Unsupported(
                 "the betting tree is not the same on every board".into(),
             ));
         }
-        street.nodes.push(TreeNode {
+        self.nodes.push(TreeNode {
             kind: Kind::Showdown,
             depth,
             arena,
@@ -125,17 +174,12 @@ impl Tree {
         if node.is_terminal() {
             if node.player & PLAYER_FOLD_FLAG == PLAYER_FOLD_FLAG {
                 let folded = (node.player & PLAYER_MASK) as usize;
-                street.nodes[id].kind = Kind::Fold { folded };
+                self.nodes[id].kind = Kind::Fold { folded };
             }
         } else if node.is_chance() {
-            street.nodes[id].kind = Kind::Chance;
-            let mut children = Vec::new();
-            for &i in &street.nodes[id].arena {
-                let chance = game.node_arena[i as usize].lock();
-                let first = i + chance.children_offset;
-                children.extend(first..first + chance.num_children as u32);
-            }
-            next.push((id, children));
+            self.nodes[id].kind = Kind::Chance;
+            let children = children.iter().flat_map(|&(first, n)| first..first + n);
+            self.next.push((id, children.collect()));
         } else {
             let player = node.player as usize;
             let na = node.num_actions();
@@ -144,30 +188,20 @@ impl Tree {
                     "a node has {na} actions; the limit is {MAX_ACTIONS}"
                 )));
             }
-            let stride = street.tables.stride[player];
-            let boards = street.tables.boards.len();
-            let locked = {
-                let arena = &street.nodes[id].arena;
-                arena
-                    .iter()
-                    .any(|&i| game.node_arena[i as usize].lock().is_locked)
-            };
-            street.nodes[id].store = self.num_elements;
-            street.nodes[id].scale = self.num_scales;
-            street.nodes[id].locked = locked;
+            let (boards, stride) = (tables.boards.len(), tables.stride[player]);
+            self.nodes[id].store = self.num_elements;
+            self.nodes[id].scale = self.num_scales;
+            self.nodes[id].locked = locked;
             // Kernels load 16 bytes at once.
             self.num_elements += ((boards * na * stride) as u64).next_multiple_of(8);
             self.num_scales += (boards * chunks(stride)) as u64;
 
-            let mut children = Vec::with_capacity(na);
-            for action in 0..na as u32 {
-                let arena = street.nodes[id].arena.iter();
-                let arena = arena
-                    .map(|&i| i + game.node_arena[i as usize].lock().children_offset + action)
-                    .collect();
-                children.push(self.add_node(game, street, depth + 1, arena, next)?);
-            }
-            street.nodes[id].kind = Kind::Action { player, children };
+            let ids = (0..na as u32).map(|action| {
+                let arena = children.iter().map(|&(first, _)| first + action).collect();
+                self.add_node(game, tables, depth + 1, arena)
+            });
+            let children = ids.collect::<Result<_, _>>()?;
+            self.nodes[id].kind = Kind::Action { player, children };
         }
         Ok(id)
     }
@@ -179,10 +213,11 @@ pub(super) struct Level {
     pub num_nodes: u32,
 }
 
-/// What the kernels need to walk a street for one traverser.
 /// The river after one line of the previous streets: its nodes in the order in which a block runs
 /// them. Slots are vectors in the shared memory of the block.
 pub(super) struct LineProgram {
+    /// Template node that it begins with.
+    pub root: usize,
     /// As in [`LineDesc`].
     pub up_reach: u32,
     pub up_cfv: u32,
@@ -223,6 +258,7 @@ pub(super) struct RiverStep {
     pub cfv: Option<u32>,
 }
 
+/// What the kernels need to walk a street for one traverser.
 #[derive(Default)]
 pub(super) struct StreetPass {
     pub nodes: Vec<NodeDesc>,
@@ -242,6 +278,9 @@ pub(super) struct StreetPass {
     /// Vectors per board in the reach and value buffers of the street.
     pub reach_slots: u32,
     pub cfv_slots: u32,
+    /// The vectors of each template node, or `NONE`. Empty on the river.
+    pub reach: Vec<u32>,
+    pub cfv: Vec<u32>,
     /// Template nodes with a lock, in the order of `NodeDesc::lock`.
     pub locked: Vec<usize>,
 }
@@ -344,13 +383,13 @@ impl PassBuilder<'_> {
 }
 
 impl StreetPass {
-    /// `up` is the parent street with its reach and cfv slots.
+    /// `up` is the pass of the parent street.
     pub fn build(
         game: &PostFlopGame,
         street: &Street,
         own: usize,
-        up: Option<(&[u32], &[u32])>,
-    ) -> (Self, Vec<u32>, Vec<u32>) {
+        up: Option<&StreetPass>,
+    ) -> Self {
         let n = street.nodes.len();
         let mut b = PassBuilder {
             game,
@@ -392,7 +431,8 @@ impl StreetPass {
         for d in (0..=depth).rev() {
             pass.push_level(&b, d, true);
         }
-        (pass, b.reach, b.cfv)
+        (pass.reach, pass.cfv) = (b.reach, b.cfv);
+        pass
     }
 
     fn push_level(&mut self, b: &PassBuilder, depth: usize, backward: bool) {
@@ -504,7 +544,7 @@ impl StreetPass {
         game: &PostFlopGame,
         street: &Street,
         own: usize,
-        up: Option<(&[u32], &[u32])>,
+        up: Option<&StreetPass>,
     ) -> Self {
         let mut b = RiverBuilder {
             game,
@@ -532,6 +572,7 @@ impl StreetPass {
             let out = b.emit(line.root, reach, true, None);
             b.free(out);
             b.pass.programs.push(LineProgram {
+                root: line.root,
                 up_reach,
                 up_cfv,
                 reach,

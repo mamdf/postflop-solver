@@ -94,7 +94,8 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
   It significantly reduces the number of calls of the default allocator, so it is recommended to use this feature when the default allocator is not so efficient.
   Note that this feature assumes that, at most, only one instance of `PostFlopGame` is available when solving in a program.
   Disabled by default.
-- `gpu`: Solves on an NVIDIA GPU (RTX 30 or newer, driver 575 or newer).
+- `gpu`: Solves on an NVIDIA GPU: RTX 50 with driver 580 or newer, or RTX 30 and 40 with a driver of
+  CUDA 13.5 or newer.
   The driver is opened at run time, so the program also runs without it.
   See [GPU](#gpu).
   Disabled by default.
@@ -111,7 +112,7 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
 ## GPU
 
 `gpu::solve_with_result_gpu` is `solve_with_result` on the GPU, and `gpu::GpuSolver` gives the
-iterations one by one. They do the updates of the CPU solver in the same order, so they reach the same
+iterations one by one; its `finalize` ends the solve with the final values of the GPU. They do the updates of the CPU solver in the same order, so they reach the same
 strategy up to rounding: with or without compression, and with ICM, rake, bubble factors and locked
 nodes. Milliseconds per iteration with compression:
 
@@ -123,7 +124,8 @@ nodes. Milliseconds per iteration with compression:
 | `turn` | under 5 MiB | 0.16 | 0.11 |
 | `river` | under 5 MiB | 0.005 | 0.066 |
 
-- A small game is faster on the CPU, and starting the GPU takes about 0.2 s.
+- A small game is faster on the CPU, and starting the GPU takes about 0.2 s. In a program that solves
+  again and again, `gpu::set_gpu_idle_time` leaves it open for the next solve.
 - The game must fit in the memory of the GPU, where it takes about the same as on the CPU:
   `gpu::vram_required` tells how much. `GpuConfig` limits it, and leaves 1 GiB free by default.
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river

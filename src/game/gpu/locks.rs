@@ -1,8 +1,8 @@
 //! Locked strategies of a game.
 
 use super::device::{Buffer, Device};
-use super::engine::place;
 use super::plan::*;
+use super::transfer::place;
 use super::*;
 use crate::interface::{Game, GameNode};
 use crate::utility::into_par_iter;
@@ -25,9 +25,9 @@ pub(super) struct MergedSuits {
     swaps: Vec<Swap>,
     /// Turn and river that the game begins with.
     root: [Card; 2],
-    /// For each set of suits dealt after the root (a bit each) and each player, the first of the
-    /// hands that play the same as each hand.
-    first: Vec<[Vec<u32>; 2]>,
+    /// For each set of suits dealt after the root (a bit each) and each player, the hands that play
+    /// the same as an earlier one, with the first of those.
+    repeated: Vec<[Vec<(u16, u16)>; 2]>,
 }
 
 struct Swap {
@@ -83,9 +83,9 @@ impl MergedSuits {
                 }
             })
             .collect();
-        let first = (0..1 << 4).map(|dealt_suits| {
+        let repeated = (0..1 << 4).map(|dealt_suits| {
             [0, 1].map(|player| {
-                let mut first: Vec<u32> = (0..game.private_cards[player].len() as u32).collect();
+                let mut first: Vec<u16> = (0..game.private_cards[player].len() as u16).collect();
                 // Three suits need several rounds.
                 loop {
                     let before = first.clone();
@@ -97,13 +97,15 @@ impl MergedSuits {
                         }
                     }
                     if first == before {
-                        break first;
+                        break;
                     }
                 }
+                let hands = (0..).zip(first);
+                hands.filter(|(hand, first)| hand != first).collect()
             })
         });
         Some(Self {
-            first: first.collect(),
+            repeated: repeated.collect(),
             swaps,
             root,
         })
@@ -123,9 +125,9 @@ impl MergedSuits {
             .fold(0, |suits, card| suits | 1 << (card & 3))
     }
 
-    /// For each hand of the player of `node`, the first of the hands that play the same there.
-    pub fn representatives(&self, node: &PostFlopNode) -> &[u32] {
-        &self.first[self.dealt_suits(node)][node.player()]
+    /// Hands of `player` that play the same as an earlier one at `node`, with the first of those.
+    pub fn repeated(&self, node: &PostFlopNode, player: usize) -> &[(u16, u16)] {
+        &self.repeated[self.dealt_suits(node)][player]
     }
 
     /// The largest difference that the locks make between hands that should play the same.
@@ -232,7 +234,7 @@ pub(super) fn upload(
             let at = data.len();
             row.push((end + at) as u64);
             data.resize(at + na * stride, -1.0f32);
-            let order = &tables.order[tables.boards[b].tab as usize][*player];
+            let order = tables.order_of(b, *player);
             for a in 0..na {
                 for (i, &h) in order.iter().enumerate() {
                     let x = lock[a * hands + h as usize];

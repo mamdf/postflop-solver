@@ -4,7 +4,7 @@ use super::*;
 use crate::action_tree::*;
 use crate::bet_size::BetSizeOptions;
 use crate::card::*;
-use crate::interface::GameNode;
+use crate::interface::{Game, GameNode};
 use crate::solver::{solve_player, solve_with_result};
 use crate::utility::*;
 use crate::{card_from_str, flop_from_str};
@@ -190,14 +190,77 @@ fn check_games([mut cpu, mut gpu]: [PostFlopGame; 2], config: &GpuConfig) {
         "exploitability",
     );
     let direct = solver.current_ev().unwrap();
+    let ev = compute_current_ev(&cpu);
     solver.write_back(&mut gpu, false).unwrap();
-    finalize(&mut cpu);
     finalize(&mut gpu);
-    let (a, b) = (compute_current_ev(&cpu), compute_current_ev(&gpu));
+    solver.finalize(&mut cpu).unwrap();
+    let stored = compute_current_ev(&gpu);
     for p in 0..2 {
-        close(a[p], direct[p], tolerance, "ev");
-        close(a[p], b[p], tolerance, "ev after write_back");
+        close(ev[p], direct[p], tolerance, "ev");
+        close(ev[p], stored[p], tolerance, "ev after write_back");
     }
+    check_solved(&gpu, &cpu);
+}
+
+/// Values that `finalize` stores in a node, decoded: those of the actions, of the player in position
+/// and of the chance node.
+fn stored_values(node: &PostFlopNode, compressed: bool) -> [Vec<f32>; 3] {
+    let decode = |values: &[i16], scale: f32| {
+        let unit = scale / i16::MAX as f32;
+        values.iter().map(|&x| x as f32 * unit).collect()
+    };
+    let mut values = [Vec::new(), Vec::new(), Vec::new()];
+    if node.is_chance() && node.cfvalue_storage_player().is_some() {
+        values[2] = if compressed {
+            decode(
+                node.cfvalues_chance_compressed(),
+                node.cfvalue_chance_scale(),
+            )
+        } else {
+            node.cfvalues_chance().to_vec()
+        };
+    } else if !node.is_chance() && !node.is_terminal() {
+        values[0] = if compressed {
+            decode(node.cfvalues_compressed(), node.cfvalue_scale())
+        } else {
+            node.cfvalues().to_vec()
+        };
+        values[1] = if compressed {
+            decode(node.cfvalues_ip_compressed(), node.cfvalue_ip_scale())
+        } else {
+            node.cfvalues_ip().to_vec()
+        };
+    }
+    values
+}
+
+/// The same strategies, finished by the CPU and by the GPU, must have the same values.
+fn check_solved(cpu: &PostFlopGame, gpu: &PostFlopGame) {
+    assert!(cpu.is_solved() && gpu.is_solved());
+    let compressed = cpu.is_compression_enabled();
+    assert!(cpu.storage1 == gpu.storage1, "the strategies differ");
+    // Here a rounding error is not relative to a sum over the iterations.
+    let step = if compressed { 4e-5 } else { 1e-5 };
+    let mut found = [0; 3];
+    for (i, (x, y)) in cpu.node_arena.iter().zip(&gpu.node_arena).enumerate() {
+        let (x, y) = (x.lock(), y.lock());
+        if !x.is_chance() {
+            assert_eq!(x.strategy_scale(), y.strategy_scale(), "node {i}");
+        }
+        let values = [&x, &y].map(|node| stored_values(node, compressed));
+        for (kind, found) in found.iter_mut().enumerate() {
+            let (x, y) = (&values[0][kind], &values[1][kind]);
+            assert_eq!(x.len(), y.len());
+            let distance = distance(x, y);
+            assert!(distance < step, "node {i}, values {kind}: {distance:e}");
+            *found += x.iter().filter(|&&x| x != 0.0).count();
+        }
+    }
+    let chance = cpu.num_storage_chance > 0;
+    assert!(
+        found[0] > 0 && found[1] > 0 && (found[2] > 0) == chance,
+        "{found:?}"
+    );
 }
 
 fn check(spot: Spot) {
@@ -694,7 +757,57 @@ fn a_failed_copy_leaves_no_iterations() {
         let stored = compute_exploitability(&game);
         assert!((stored - uniform).abs() > 1.0, "{stored} {uniform}");
         close(stored, exploitability, 1e-3, "stored exploitability");
+
+        // The same at the end of a solve, whatever the copy that fails.
+        let mut failures = 0;
+        loop {
+            let mut solver = GpuSolver::new(&game, &config()).unwrap();
+            solver.load_state(&game).unwrap();
+            let mut ended = self::game(&spot);
+            ended.allocate_memory(compressed);
+            device::DOWNLOADS.set(failures);
+            let result = solver.finalize(&mut ended);
+            device::DOWNLOADS.set(usize::MAX);
+            if result.is_ok() {
+                close(compute_exploitability(&ended), stored, 1e-3, "at the end");
+                break;
+            }
+            assert!(ended.is_ready() && !ended.is_solved());
+            assert_eq!(compute_exploitability(&ended), uniform);
+            failures += 1;
+        }
+        // Values of the turn for each player, of the river, scales, and parts of the other two.
+        assert!(failures > 6, "{failures}");
     }
+}
+
+#[test]
+fn ends_on_the_cpu_without_room() {
+    let spot = Spot {
+        board: "QhJd2h7c",
+        ..SPOT
+    };
+    let mut games = [0; 2].map(|_| {
+        let mut game = game(&spot);
+        game.allocate_memory(true);
+        game
+    });
+    let needed = vram_required(&games[0], &config()).unwrap();
+    for (game, spare) in games.iter_mut().zip([0, 1 << 30]) {
+        let config = GpuConfig {
+            max_vram: Some(needed + spare),
+            ..config()
+        };
+        let mut solver = GpuSolver::new(game, &config).unwrap();
+        for t in 0..5 {
+            solver.step(t).unwrap();
+        }
+        let before = device::allocated();
+        solver.finalize(game).unwrap();
+        assert_eq!(device::allocated() > before, spare > 0);
+    }
+    let [cpu, gpu] = games;
+    check_solved(&cpu, &gpu);
 }
 
 #[test]

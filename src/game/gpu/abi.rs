@@ -254,6 +254,10 @@ kernels! {
     RiverEvF32 = "river_ev_f32",
     RiverBestI16 = "river_best_i16",
     RiverBestF32 = "river_best_f32",
+    OwnSaveI16 = "own_save_i16",
+    OwnSaveF32 = "own_save_f32",
+    RiverSaveI16 = "river_save_i16",
+    RiverSaveF32 = "river_save_f32",
 }
 
 /// Shared memory of a block that evaluates terminal nodes (`struct Shared` in `kernels.cu`).

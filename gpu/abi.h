@@ -124,7 +124,8 @@ struct Params {
     // Storage: u16 and i16, or f32. 16-bit regrets have a scale per warp. 16-bit strategies are
     // fractions of the largest sum that a strategy can have, which is the same for every node.
     u64 strat, regret, rscale;
-    // Temporaries of the street being processed and of its parent.
+    // Temporaries of the street being processed and of its parent. The river has no `reach`: when it
+    // saves the values, that is where those of the roots go, by line and board (0: nowhere).
     u64 reach, cfv, up_reach, up_cfv;
     // Descriptors.
     u64 nodes, acts, slots, lines, boards;

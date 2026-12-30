@@ -734,27 +734,12 @@ impl PostFlopGame {
         Ok(())
     }
 
-    /// Makes the system give the memory of the storage now. A solve on the GPU fills it only at the
-    /// end, and until then other processes would count it as free.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn touch_storage(&self) {
-        const PAGE: usize = 4096;
-        for storage in self.storage() {
-            // As an address, because threads do not share pointers.
-            let start = storage.as_ptr() as usize;
-            into_par_iter(0..storage.len().div_ceil(PAGE)).for_each(|page| {
-                let at = (start + page * PAGE) as *mut u8;
-                unsafe { at.write_volatile(at.read_volatile()) };
-            });
-        }
-    }
-
     fn storage_bytes(&self) -> u64 {
         let storage = self.storage();
         storage.iter().map(|x| x.len() as u64).sum()
     }
 
-    fn storage(&self) -> [&Vec<u8>; 4] {
+    pub(super) fn storage(&self) -> [&Vec<u8>; 4] {
         [
             &self.storage1,
             &self.storage2,
