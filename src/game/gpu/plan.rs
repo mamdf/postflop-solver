@@ -20,7 +20,6 @@ pub(super) enum Kind {
 /// A node of a street's betting tree.
 pub(super) struct TreeNode {
     pub kind: Kind,
-    pub line: usize,
     pub depth: usize,
     /// Arena index per board.
     pub arena: Vec<u32>,
@@ -51,6 +50,16 @@ pub(super) struct Tree {
 
 pub(super) fn chunks(stride: usize) -> usize {
     stride.div_ceil(CHUNK)
+}
+
+impl Line {
+    /// Reach and value slots of the chance node, given those of the parent street. A game that
+    /// begins on the river has a chance node of its own, with one slot of each.
+    fn up(&self, up: Option<(&[u32], &[u32])>) -> (u32, u32) {
+        up.map_or((0, 0), |(reach, cfv)| {
+            (reach[self.parent], cfv[self.parent])
+        })
+    }
 }
 
 impl Tree {
@@ -108,7 +117,6 @@ impl Tree {
         }
         street.nodes.push(TreeNode {
             kind: Kind::Showdown,
-            line,
             depth,
             arena,
             store: 0,
@@ -166,24 +174,26 @@ impl Tree {
     }
 }
 
-/// Nodes of one level, sorted by line: `first[l]` is the first one of line `l` or a later one.
+/// Nodes of one level.
 pub(super) struct Level {
-    pub first: Vec<u32>,
+    pub node0: u32,
+    pub num_nodes: u32,
 }
 
 /// What the kernels need to walk a street for one traverser.
+#[derive(Default)]
 pub(super) struct StreetPass {
     pub nodes: Vec<NodeDesc>,
     pub acts: Vec<ActDesc>,
     pub slots: Vec<u32>,
     pub lines: Vec<LineDesc>,
-    /// Opponent levels from the root down.
+    /// Opponent levels from the root down. Empty on the river.
     pub forward: Vec<Level>,
-    /// Traverser levels from the leaves up.
+    /// Traverser levels from the leaves up. Empty on the river.
     pub backward: Vec<Level>,
-    /// First reach and cfv slot of each line, plus the end.
-    pub reach_slots: Vec<u32>,
-    pub cfv_slots: Vec<u32>,
+    /// Vectors per board in the reach and value buffers of the street.
+    pub reach_slots: u32,
+    pub cfv_slots: u32,
     /// Template nodes with a lock, in the order of `NodeDesc::lock`.
     pub locked: Vec<usize>,
 }
@@ -255,8 +265,8 @@ impl PassBuilder<'_> {
                 ends
             }
             Kind::Chance => true,
-            // The parent evaluates its terminal children; only a line's root needs a slot.
-            Kind::Fold { .. } | Kind::Showdown => street.nodes[id].depth == 0,
+            // The parent evaluates its terminal children.
+            Kind::Fold { .. } | Kind::Showdown => false,
         };
         if new_cfv {
             self.cfv[id] = self.next_cfv;
@@ -303,41 +313,27 @@ impl StreetPass {
             next_reach: 0,
             next_cfv: 0,
         };
-        let mut pass = StreetPass {
-            nodes: Vec::new(),
-            acts: Vec::new(),
-            slots: Vec::new(),
-            lines: Vec::new(),
-            forward: Vec::new(),
-            backward: Vec::new(),
-            reach_slots: Vec::new(),
-            cfv_slots: Vec::new(),
-            locked: Vec::new(),
-        };
+        let mut pass = StreetPass::default();
 
         for line in &street.lines {
-            pass.reach_slots.push(b.next_reach);
-            pass.cfv_slots.push(b.next_cfv);
             let reach = b.next_reach;
             b.next_reach += 1;
             b.assign(line.root, reach);
         }
-        pass.reach_slots.push(b.next_reach);
-        pass.cfv_slots.push(b.next_cfv);
+        pass.reach_slots = b.next_reach;
+        pass.cfv_slots = b.next_cfv;
 
         for line in &street.lines {
             let slots = pass.slots.len() as u32;
             b.sum_of(line.root, &mut pass.slots);
-            let (up_reach, up_cfv) = up.map_or((NONE, NONE), |(reach, cfv)| {
-                (reach[line.parent], cfv[line.parent])
-            });
+            let (up_reach, up_cfv) = line.up(up);
             pass.lines.push(LineDesc {
                 up_reach,
                 up_cfv,
                 reach: b.reach[line.root],
                 slots,
                 nslots: pass.slots.len() as u32 - slots,
-                pad: 0,
+                ..Default::default()
             });
         }
 
@@ -354,11 +350,7 @@ impl StreetPass {
     fn push_level(&mut self, b: &PassBuilder, depth: usize, backward: bool) {
         let street = b.street;
         let start = self.nodes.len();
-        let mut first = Vec::with_capacity(street.lines.len() + 1);
         for (id, node) in street.nodes.iter().enumerate() {
-            while first.len() <= node.line {
-                first.push(self.nodes.len() as u32);
-            }
             if node.depth != depth {
                 continue;
             }
@@ -366,12 +358,8 @@ impl StreetPass {
                 Kind::Action { player, children } if (*player == b.own) == backward => {
                     self.push_node(b, id, children, backward);
                 }
-                Kind::Showdown if depth == 0 && backward => self.push_runout(b, id),
                 _ => {}
             }
-        }
-        while first.len() <= street.lines.len() {
-            first.push(self.nodes.len() as u32);
         }
         if self.nodes.len() > start {
             let levels = if backward {
@@ -379,46 +367,21 @@ impl StreetPass {
             } else {
                 &mut self.forward
             };
-            levels.push(Level { first });
+            levels.push(Level {
+                node0: start as u32,
+                num_nodes: (self.nodes.len() - start) as u32,
+            });
         }
     }
 
     fn push_node(&mut self, b: &PassBuilder, id: usize, children: &[usize], own: bool) {
-        let node = &b.street.nodes[id];
-        let mut desc = NodeDesc {
-            store: node.store,
-            scale: node.scale as u32,
-            reach: b.reach[id],
-            cfv: b.cfv[id],
-            act: self.acts.len() as u32,
-            na: children.len() as u32,
-            lock: -1,
-            ..Default::default()
-        };
-        if node.locked {
-            desc.lock = self.locked.len() as i32;
-            self.locked.push(id);
-        }
+        let mut desc = self.describe(b.street, id, children.len());
+        desc.reach = b.reach[id];
+        desc.cfv = b.cfv[id];
         for &c in children {
-            let child = &b.street.nodes[c];
-            let act = match child.kind {
-                Kind::Fold { folded } => {
-                    let pay = payoff(b.game, child.arena[0], b.own);
-                    desc.flags |= NODE_FOLD;
-                    desc.af = if folded == b.own { pay.lose } else { pay.win } as f32;
-                    ActDesc {
-                        kind: ACT_FOLD,
-                        ..Default::default()
-                    }
-                }
-                Kind::Showdown => {
-                    desc.set_showdown(payoff(b.game, child.arena[0], b.own));
-                    ActDesc {
-                        kind: ACT_SHOWDOWN,
-                        ..Default::default()
-                    }
-                }
-                _ if own => {
+            let act = match self.terminal(b.game, &b.street.nodes[c], b.own, &mut desc) {
+                Some(act) => act,
+                None if own => {
                     let a = self.slots.len() as u32;
                     b.sum_of(c, &mut self.slots);
                     ActDesc {
@@ -428,7 +391,7 @@ impl StreetPass {
                         pad: 0,
                     }
                 }
-                _ => ActDesc {
+                None => ActDesc {
                     kind: ACT_CHILD,
                     a: b.reach[c],
                     ..Default::default()
@@ -439,23 +402,95 @@ impl StreetPass {
         self.nodes.push(desc);
     }
 
-    /// An all-in that runs out to the river: a showdown right at the line's root.
-    fn push_runout(&mut self, b: &PassBuilder, id: usize) {
+    /// The fields of a node that do not depend on its slots.
+    fn describe(&mut self, street: &Street, id: usize, num_actions: usize) -> NodeDesc {
+        let node = &street.nodes[id];
         let mut desc = NodeDesc {
-            reach: b.reach[id],
-            cfv: b.cfv[id],
+            store: node.store,
+            scale: node.scale as u32,
             act: self.acts.len() as u32,
-            na: 1,
-            flags: NODE_NO_STORE,
+            na: num_actions as u32,
             lock: -1,
             ..Default::default()
         };
-        desc.set_showdown(payoff(b.game, b.street.nodes[id].arena[0], b.own));
-        self.acts.push(ActDesc {
-            kind: ACT_SHOWDOWN,
+        if node.locked {
+            desc.lock = self.locked.len() as i32;
+            self.locked.push(id);
+        }
+        desc
+    }
+
+    /// Adds the payoffs of a terminal child to `desc`. `None` if the hand goes on.
+    fn terminal(
+        &self,
+        game: &PostFlopGame,
+        child: &TreeNode,
+        own: usize,
+        desc: &mut NodeDesc,
+    ) -> Option<ActDesc> {
+        let kind = match child.kind {
+            Kind::Fold { folded } => {
+                let pay = payoff(game, child.arena[0], own);
+                desc.flags |= NODE_FOLD;
+                desc.af = if folded == own { pay.lose } else { pay.win } as f32;
+                ACT_FOLD
+            }
+            Kind::Showdown => {
+                let pay = payoff(game, child.arena[0], own);
+                desc.flags |= NODE_SHOWDOWN;
+                desc.aw = pay.win as f32;
+                desc.al = pay.lose as f32;
+                desc.at = pay.tie as f32;
+                ACT_SHOWDOWN
+            }
+            _ => return None,
+        };
+        Some(ActDesc {
+            kind,
             ..Default::default()
-        });
-        self.nodes.push(desc);
+        })
+    }
+
+    /// The river: a program per line, which one block runs from beginning to end.
+    pub fn build_river(
+        game: &PostFlopGame,
+        street: &Street,
+        own: usize,
+        up: Option<(&[u32], &[u32])>,
+    ) -> Result<Self, GpuError> {
+        let mut b = RiverBuilder {
+            game,
+            street,
+            own,
+            pass: StreetPass::default(),
+            reach: Slots::default(),
+            values: Slots::default(),
+        };
+        let mut lines = Vec::new();
+        for line in &street.lines {
+            let (up_reach, up_cfv) = line.up(up);
+            let op0 = b.pass.nodes.len() as u32;
+            let (reach, value) = (b.reach.take(), b.values.take());
+            b.emit(line.root, reach, value, false);
+            b.reach.free(reach);
+            b.values.free(value);
+            lines.push(LineDesc {
+                up_reach,
+                up_cfv,
+                op0,
+                nops: b.pass.nodes.len() as u32 - op0,
+                ..Default::default()
+            });
+        }
+        if b.reach.used.len() > REACH_SLOTS || b.values.used.len() > VALUE_SLOTS {
+            return Err(GpuError::Unsupported(
+                "the river tree has too many bet sizes".into(),
+            ));
+        }
+        // Blocks start in this order: the long ones must not be the last.
+        lines.sort_by_key(|line| std::cmp::Reverse(line.nops));
+        b.pass.lines = lines;
+        Ok(b.pass)
     }
 
     pub fn bytes(&self, boards: usize) -> u64 {
@@ -467,78 +502,137 @@ impl StreetPass {
     }
 }
 
-impl NodeDesc {
-    fn set_showdown(&mut self, pay: Payoff) {
-        self.flags |= NODE_SHOWDOWN;
-        self.aw = pay.win as f32;
-        self.al = pay.lose as f32;
-        self.at = pay.tie as f32;
+/// Slots of a river block, taken and freed while the program is written.
+#[derive(Default)]
+struct Slots {
+    used: Vec<bool>,
+}
+
+impl Slots {
+    fn take(&mut self) -> u32 {
+        let free = self.used.iter().position(|used| !used);
+        let slot = free.unwrap_or_else(|| {
+            self.used.push(false);
+            self.used.len() - 1
+        });
+        self.used[slot] = true;
+        slot as u32
+    }
+
+    fn free(&mut self, slot: u32) {
+        self.used[slot as usize] = false;
     }
 }
 
-/// Lines and parent boards that are processed together.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Tile {
-    pub lines: (usize, usize),
-    pub boards: (usize, usize),
-    /// Boards of the parent street.
-    pub parents: (usize, usize),
+struct RiverBuilder<'a> {
+    game: &'a PostFlopGame,
+    street: &'a Street,
+    own: usize,
+    pass: StreetPass,
+    reach: Slots,
+    values: Slots,
 }
 
-/// Splits a street so that the temporaries of a tile take about `target` bytes.
-pub(super) fn tiles(
-    pass: &StreetPass,
-    boards: &StreetBoards,
-    own: usize,
-    target: u64,
-) -> Vec<Tile> {
-    let (so, sp) = (boards.stride[own ^ 1] as u64, boards.stride[own] as u64);
-    let lines = pass.lines.len();
-    let num_boards = boards.boards.len();
-    let parents = boards.first_child.len().max(2) - 1;
-    let per_board = |l0: usize, l1: usize| {
-        4 * ((pass.reach_slots[l1] - pass.reach_slots[l0]) as u64 * so
-            + (pass.cfv_slots[l1] - pass.cfv_slots[l0]) as u64 * sp)
-    };
-    let mut out = Vec::new();
-    let mut l0 = 0;
-    while l0 < lines {
-        let mut l1 = l0 + 1;
-        while l1 < lines && per_board(l0, l1 + 1) * num_boards as u64 <= target {
-            l1 += 1;
+impl RiverBuilder<'_> {
+    /// Value slots that the subtree takes besides its result.
+    fn need(&self, id: usize) -> usize {
+        let Kind::Action { player, children } = &self.street.nodes[id].kind else {
+            return 0;
+        };
+        let mut needs: Vec<usize> = self.going_on(children).map(|c| self.need(c)).collect();
+        if *player != self.own {
+            return needs.into_iter().max().unwrap_or(0);
         }
-        let bytes = per_board(l0, l1) * num_boards as u64;
-        if boards.first_child.is_empty() || bytes <= target {
-            out.push(Tile {
-                lines: (l0, l1),
-                boards: (0, num_boards),
-                parents: (0, parents),
-            });
-        } else {
-            let split = (bytes.div_ceil(target.max(1)) as usize).clamp(1, parents);
-            for i in 0..split {
-                let (p0, p1) = (i * parents / split, (i + 1) * parents / split);
-                out.push(Tile {
-                    lines: (l0, l1),
-                    boards: (
-                        boards.first_child[p0] as usize,
-                        boards.first_child[p1] as usize,
-                    ),
-                    parents: (p0, p1),
-                });
+        needs.sort_unstable_by_key(|&n| std::cmp::Reverse(n));
+        needs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| i + 1 + n)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn going_on<'c>(&'c self, children: &'c [usize]) -> impl Iterator<Item = usize> + 'c {
+        let action = |c: &usize| matches!(self.street.nodes[*c].kind, Kind::Action { .. });
+        children.iter().copied().filter(move |c| action(c))
+    }
+
+    /// Writes the program of a subtree that the opponent reaches with slot `reach`. Its values go
+    /// to slot `out`, on top of what is there when `add`.
+    fn emit(&mut self, id: usize, reach: u32, out: u32, add: bool) {
+        let street = self.street;
+        let node = &street.nodes[id];
+        let add_flag = |add| if add { NODE_ADD } else { 0 };
+        match &node.kind {
+            Kind::Action { player, children } if *player == self.own => {
+                // The child that needs most slots first: the results of the others would wait.
+                let mut order: Vec<usize> = self.going_on(children).collect();
+                order.sort_by_key(|&c| std::cmp::Reverse(self.need(c)));
+                let mut slots = std::collections::HashMap::new();
+                for c in order {
+                    let slot = self.values.take();
+                    self.emit(c, reach, slot, false);
+                    slots.insert(c, slot);
+                }
+                let mut desc = self.pass.describe(street, id, children.len());
+                desc.reach = reach;
+                desc.cfv = out;
+                desc.flags = NODE_OWN | add_flag(add);
+                for c in children {
+                    let child = &street.nodes[*c];
+                    let act = self.pass.terminal(self.game, child, self.own, &mut desc);
+                    self.pass.acts.push(act.unwrap_or_else(|| ActDesc {
+                        kind: ACT_CHILD,
+                        a: slots[c],
+                        ..Default::default()
+                    }));
+                }
+                self.pass.nodes.push(desc);
+                slots.into_values().for_each(|slot| self.values.free(slot));
+            }
+            Kind::Action { children, .. } => {
+                let mut desc = self.pass.describe(street, id, children.len());
+                desc.reach = reach;
+                let mut next = Vec::new();
+                for &c in children {
+                    let child = &street.nodes[c];
+                    let act = self.pass.terminal(self.game, child, self.own, &mut desc);
+                    self.pass.acts.push(act.unwrap_or_else(|| {
+                        let slot = self.reach.take();
+                        next.push((c, slot));
+                        ActDesc {
+                            kind: ACT_CHILD,
+                            a: slot,
+                            ..Default::default()
+                        }
+                    }));
+                }
+                let ends = desc.flags & (NODE_FOLD | NODE_SHOWDOWN) != 0;
+                desc.cfv = if ends { out } else { NONE };
+                desc.flags |= add_flag(add);
+                self.pass.nodes.push(desc);
+                let mut add = add || ends;
+                for (c, slot) in next {
+                    self.emit(c, slot, out, add);
+                    self.reach.free(slot);
+                    add = true;
+                }
+            }
+            // An all-in that runs out to the river: a showdown right at the line's root.
+            _ => {
+                let mut desc = NodeDesc {
+                    reach,
+                    cfv: out,
+                    act: self.pass.acts.len() as u32,
+                    na: 1,
+                    lock: -1,
+                    ..Default::default()
+                };
+                let act = self.pass.terminal(self.game, node, self.own, &mut desc);
+                desc.flags |= NODE_OWN | NODE_NO_STORE | add_flag(add);
+                self.pass.acts.extend(act);
+                self.pass.nodes.push(desc);
             }
         }
-        l0 = l1;
     }
-    out
-}
-
-pub(super) fn tile_bytes(pass: &StreetPass, tile: &Tile, so: usize, sp: usize) -> (u64, u64) {
-    let boards = (tile.boards.1 - tile.boards.0) as u64;
-    let (l0, l1) = tile.lines;
-    let slots = |s: &[u32]| (s[l1] - s[l0]) as u64;
-    (
-        slots(&pass.reach_slots) * boards * so as u64 * 4,
-        slots(&pass.cfv_slots) * boards * sp as u64 * 4,
-    )
 }

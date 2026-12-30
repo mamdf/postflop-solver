@@ -12,6 +12,7 @@
 #define METHOD FN
 #define PAR(t) for (u32 t = threadIdx.x, pfs_once = 1; pfs_once; pfs_once = 0)
 #define SYNC __syncthreads()
+#define WARP_SYNC __syncwarp()
 extern __shared__ u32 pfs_shared[];
 #define KERNEL(name, body) \
     extern "C" __global__ void name(Params p) { body(p, blockIdx.x, blockDim.x, pfs_shared); }
@@ -84,24 +85,29 @@ FN void block_sum(LV<float>& x, LV<float>& out, float* tmp, u32 threads) {
     }
 }
 
-// Exclusive scan over the block's threads, exact modulo 2^32. `total` gets the block's sum.
-FN void block_scan(LV<u32>& x, LV<u32>& out, LV<u32>& total, u32* tmp, u32 threads) {
-    u32 lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = threads >> 5;
-    u32 run = x.v;
+// Exclusive scans of `x` and `y` over the block's threads, exact modulo 2^32, and their totals.
+// Each `tmp` holds one word per warp, with the rules of `block_sum`.
+FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32* xtmp, LV<u32>& y,
+                    LV<u32>& yout, LV<u32>& ytotal, u32* ytmp, u32 threads) {
+    const u32 lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = threads >> 5;
+    u32 a = x.v, b = y.v;
     for (u32 o = 1; o < 32; o <<= 1) {
-        u32 y = __shfl_up_sync(0xffffffffu, run, o);
-        if (lane >= o) run += y;
+        const u32 c = __shfl_up_sync(0xffffffffu, a, o), d = __shfl_up_sync(0xffffffffu, b, o);
+        if (lane >= o) { a += c; b += d; }
     }
-    if (lane == 31) tmp[w] = run;
+    if (lane == 31) { xtmp[w] = a; ytmp[w] = b; }
     __syncthreads();
-    u32 before = 0, all = 0;
+    u32 before = 0, all = 0, ybefore = 0, yall = 0;
     for (u32 i = 0; i < nw; i++) {
-        u32 y = tmp[i];
-        if (i < w) before += y;
-        all += y;
+        const u32 c = xtmp[i], d = ytmp[i];
+        if (i < w) { before += c; ybefore += d; }
+        all += c;
+        yall += d;
     }
-    out.v = before + run - x.v;
-    total.v = all;
+    xout.v = before + a - x.v;
+    xtotal.v = all;
+    yout.v = ybefore + b - y.v;
+    ytotal.v = yall;
 }
 
 // Largest value of each warp.
@@ -120,6 +126,7 @@ FN void warp_max(LV<float>& x, u32) {
 #define METHOD inline
 #define PAR(t) for (u32 t = 0; t < threads; t++)
 #define SYNC ((void)0)
+#define WARP_SYNC ((void)0)
 #define KERNEL(name, body) \
     static void name(const Params& p, u32 block, u32 threads, u32* mem) { body(p, block, threads, mem); }
 #define PFS_HOST_THREADS 1024
@@ -171,10 +178,16 @@ FN void block_sum(LV<float>& x, LV<float>& out, float*, u32 threads) {
     }
     for (u32 t = 0; t < threads; t++) out.v[t] = all;
 }
-FN void block_scan(LV<u32>& x, LV<u32>& out, LV<u32>& total, u32*, u32 threads) {
-    u32 run = 0;
-    for (u32 t = 0; t < threads; t++) { out.v[t] = run; run += x.v[t]; }
-    for (u32 t = 0; t < threads; t++) total.v[t] = run;
+FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32*, LV<u32>& y, LV<u32>& yout,
+                    LV<u32>& ytotal, u32*, u32 threads) {
+    u32 run = 0, yrun = 0;
+    for (u32 t = 0; t < threads; t++) {
+        xout.v[t] = run;
+        yout.v[t] = yrun;
+        run += x.v[t];
+        yrun += y.v[t];
+    }
+    for (u32 t = 0; t < threads; t++) { xtotal.v[t] = run; ytotal.v[t] = yrun; }
 }
 FN void warp_max(LV<float>& x, u32 threads) {
     for (u32 w = 0; w < threads; w += 32) {

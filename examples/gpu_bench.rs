@@ -3,7 +3,7 @@
 //! cargo run --release --features gpu --example gpu_bench -- [spot] [options]
 //!
 //! Options: --iterations N, --cpu N (iterations on the CPU, 0 skips it), --f32, --vram-gb X,
-//! --tile-mb X, --profile (time per kernel).
+//! --blocks N, --profile (time per kernel).
 
 use postflop_solver::gpu::*;
 use postflop_solver::*;
@@ -139,7 +139,7 @@ fn main() {
             "--iterations" => iterations = value() as u32,
             "--cpu" => cpu_iterations = value() as u32,
             "--vram-gb" => config.max_vram = Some((value() * (1u64 << 30) as f64) as u64),
-            "--tile-mb" => config.tile_bytes = (value() * (1u64 << 20) as f64) as u64,
+            "--blocks" => config.river_blocks = value() as usize,
             "--f32" => compressed = false,
             "--profile" => profile = true,
             #[cfg(feature = "gpu-host")]

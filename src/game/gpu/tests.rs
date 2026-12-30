@@ -293,9 +293,9 @@ fn icm() {
 }
 
 #[test]
-fn small_tiles() {
+fn one_block_per_turn_board() {
     let config = GpuConfig {
-        tile_bytes: 1 << 16,
+        river_blocks: 1,
         ..host()
     };
     check_with(&FLOP, true, &config, |_| {});

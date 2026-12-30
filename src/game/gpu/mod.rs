@@ -34,9 +34,9 @@ pub struct GpuConfig {
     pub max_vram: Option<u64>,
     /// Device memory always left free for the desktop and for other programs.
     pub vram_reserve: u64,
-    /// Temporaries of the subtrees that are processed together. The solve is fastest when they
-    /// fit in the L2 cache of the GPU.
-    pub tile_bytes: u64,
+    /// Blocks that the river of an iteration is split into at least, when the tree is small. Too few
+    /// leave a part of the GPU idle, and more of them repeat some work.
+    pub river_blocks: usize,
     /// 16-bit storage, for [`vram_required`] on a game whose memory is not allocated yet.
     pub compression: bool,
     /// Run the kernels on the CPU. Only for tests: it is slower than the CPU solver.
@@ -50,7 +50,7 @@ impl Default for GpuConfig {
             device: 0,
             max_vram: None,
             vram_reserve: 1 << 30,
-            tile_bytes: 24 << 20,
+            river_blocks: 8192,
             compression: true,
             #[cfg(feature = "gpu-host")]
             host: false,

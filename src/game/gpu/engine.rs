@@ -23,17 +23,23 @@ struct TableBuffers {
     gather: [Buffer; 2],
     back: [Buffer; 2],
     back_board: Buffer,
+    first_child: Buffer,
 }
 
 /// Node lists of a street for one traverser, on the device.
 struct PassBuffers {
     plan: StreetPass,
-    tiles: Vec<Tile>,
     nodes: Buffer,
     acts: Buffer,
     slots: Buffer,
     lines: Buffer,
     lock_index: Buffer,
+}
+
+/// Reach and value vectors of a street.
+struct Vectors {
+    reach: Buffer,
+    cfv: Buffer,
 }
 
 /// What a traversal does at the traverser's nodes.
@@ -62,8 +68,13 @@ pub struct GpuSolver {
     regret: Buffer,
     sscale: Buffer,
     rscale: Buffer,
-    /// Reach and values of each street.
-    temps: Vec<(Buffer, Buffer)>,
+    /// Vectors of the flop and turn. A game that begins on the river has a single entry, for the
+    /// chance node that comes before it.
+    vectors: Vec<Vectors>,
+    /// Values of the river blocks, when several share a line and a turn board.
+    river_parts: Buffer,
+    /// Blocks per line and turn board, for each traverser.
+    num_parts: [usize; 2],
     /// Lock rows of each street.
     locks: Vec<Buffer>,
     root_reach: [Buffer; 2],
@@ -73,84 +84,95 @@ pub struct GpuSolver {
     profile: std::sync::Mutex<Option<Profile>>,
 }
 
+const FORWARD: usize = 0;
+const BACKWARD: usize = 1;
+const RIVER: usize = 2;
+
 /// The node lists and sizes of a game, before anything is allocated.
 struct Layout {
     tree: Tree,
-    passes: [Vec<(StreetPass, Vec<Tile>)>; 2],
-    temps: Vec<(u64, u64)>,
+    passes: [Vec<StreetPass>; 2],
+    /// Elements of the reach and value buffers of each street.
+    vectors: Vec<[usize; 2]>,
+    num_parts: [usize; 2],
+    river_parts: usize,
     compressed: bool,
     bytes: u64,
 }
 
 impl Layout {
-    fn new(game: &PostFlopGame, config: &GpuConfig, budget: u64) -> Result<Self, GpuError> {
+    fn new(game: &PostFlopGame, config: &GpuConfig) -> Result<Self, GpuError> {
         let compressed = match game.is_memory_allocated() {
             Some(compressed) => compressed,
             None => config.compression,
         };
         let tree = Tree::build(game)?;
-        let passes = [0, 1].map(|own| {
-            let mut out: Vec<(StreetPass, Vec<Tile>)> = Vec::new();
+        let mut passes = [Vec::new(), Vec::new()];
+        for (own, passes) in passes.iter_mut().enumerate() {
             let mut up: Option<(Vec<u32>, Vec<u32>)> = None;
             for street in &tree.streets {
                 let slots = up.as_ref().map(|(r, c)| (&r[..], &c[..]));
-                let (pass, reach, cfv) = StreetPass::build(game, street, own, slots);
-                up = Some((reach, cfv));
-                out.push((pass, Vec::new()));
-            }
-            out
-        });
-        let mut layout = Self {
-            tree,
-            passes,
-            temps: Vec::new(),
-            compressed,
-            bytes: 0,
-        };
-        // Smaller tiles need less memory and more launches.
-        let mut target = config.tile_bytes;
-        layout.split(target);
-        while layout.bytes > budget && target > MIN_TILE_BYTES {
-            target /= 2;
-            layout.split(target);
-        }
-        Ok(layout)
-    }
-
-    fn split(&mut self, target: u64) {
-        let last = self.tree.streets.len() - 1;
-        self.temps = vec![(0, 0); last + 1];
-        for own in 0..2 {
-            for (i, (pass, tiled)) in self.passes[own].iter_mut().enumerate() {
-                let tables = &self.tree.streets[i].tables;
-                let target = if i == last && i > 0 { target } else { u64::MAX };
-                *tiled = tiles(pass, tables, own, target);
-                for tile in tiled.iter() {
-                    let (so, sp) = (tables.stride[own ^ 1], tables.stride[own]);
-                    let (reach, cfv) = tile_bytes(pass, tile, so, sp);
-                    self.temps[i].0 = self.temps[i].0.max(reach);
-                    self.temps[i].1 = self.temps[i].1.max(cfv);
+                if street.tables.street == 2 {
+                    passes.push(StreetPass::build_river(game, street, own, slots)?);
+                } else {
+                    let (pass, reach, cfv) = StreetPass::build(game, street, own, slots);
+                    up = Some((reach, cfv));
+                    passes.push(pass);
                 }
             }
         }
 
-        let element = if self.compressed { 2 } else { 4 };
-        self.bytes = 2 * element * self.tree.num_elements;
-        if self.compressed {
-            self.bytes += 2 * 4 * self.tree.num_scales;
-        }
-        self.bytes += self.temps.iter().map(|(r, c)| r + c).sum::<u64>();
-        for (i, street) in self.tree.streets.iter().enumerate() {
-            self.bytes += street.tables.bytes();
-            let boards = street.tables.boards.len();
-            for own in 0..2 {
-                self.bytes += self.passes[own][i].0.bytes(boards);
+        let river = tree.streets.len() - 1;
+        let mut vectors = vec![[0; 2]; river.max(1)];
+        let (mut num_parts, mut river_parts) = ([1; 2], 0);
+        for own in 0..2 {
+            let streets = &tree.streets;
+            let [so, sp] = [own ^ 1, own].map(|p| move |i: usize| streets[i].tables.stride[p]);
+            for (i, size) in vectors.iter_mut().enumerate() {
+                let boards = tree.streets[i].tables.boards.len();
+                let slots = match &passes[own][i] {
+                    _ if river == 0 => [1, 1],
+                    pass => [pass.reach_slots as usize, pass.cfv_slots as usize],
+                };
+                size[0] = size[0].max(slots[0] * boards * so(i));
+                size[1] = size[1].max(slots[1] * boards * sp(i));
+            }
+            let tables = &tree.streets[river].tables;
+            let parents = tables.first_child.len() - 1;
+            let blocks = passes[own][river].lines.len() * parents;
+            let children = tables.first_child.windows(2).map(|w| w[1] - w[0]).max();
+            num_parts[own] = config
+                .river_blocks
+                .div_ceil(blocks)
+                .clamp(1, children.unwrap_or(1) as usize);
+            if num_parts[own] > 1 {
+                let up = sp(river.saturating_sub(1));
+                river_parts = river_parts.max(blocks * num_parts[own] * up);
             }
         }
+
+        let element = if compressed { 2 } else { 4 };
+        let mut bytes = 2 * element * tree.num_elements;
+        if compressed {
+            bytes += 2 * 4 * tree.num_scales;
+        }
+        bytes += 4 * (vectors.iter().flatten().sum::<usize>() + river_parts) as u64;
+        for (i, street) in tree.streets.iter().enumerate() {
+            bytes += street.tables.bytes();
+            let boards = street.tables.boards.len();
+            bytes += passes.iter().map(|p| p[i].bytes(boards)).sum::<u64>();
+        }
+        Ok(Self {
+            tree,
+            passes,
+            vectors,
+            num_parts,
+            river_parts,
+            compressed,
+            bytes,
+        })
     }
 }
-
-const MIN_TILE_BYTES: u64 = 1 << 20;
 
 impl GpuSolver {
     /// Copies the tree of `game` to the GPU, with every regret and strategy at zero.
@@ -166,7 +188,7 @@ impl GpuSolver {
         check_supported(game)?;
         let device = open(config)?;
         let budget = config.budget(&device)?;
-        let layout = Layout::new(game, config, budget)?;
+        let layout = Layout::new(game, config)?;
         if layout.bytes > budget {
             return Err(GpuError::OutOfMemory {
                 needed: layout.bytes,
@@ -180,7 +202,9 @@ impl GpuSolver {
         let Layout {
             tree,
             passes,
-            temps,
+            vectors: sizes,
+            num_parts,
+            river_parts,
             compressed,
             bytes,
         } = layout;
@@ -202,10 +226,14 @@ impl GpuSolver {
         let sscale = d.alloc_zeroed(scales)?;
         let rscale = d.alloc_zeroed(scales)?;
 
-        let mut temp_buffers = Vec::new();
-        for (reach, cfv) in temps {
-            temp_buffers.push((d.alloc(reach as usize)?, d.alloc(cfv as usize)?));
+        let mut vectors = Vec::new();
+        for [reach, cfv] in sizes {
+            vectors.push(Vectors {
+                reach: d.alloc(4 * reach)?,
+                cfv: d.alloc(4 * cfv)?,
+            });
         }
+        let river_parts = d.alloc(4 * river_parts)?;
 
         let mut tables = Vec::new();
         let mut locks = Vec::new();
@@ -219,7 +247,7 @@ impl GpuSolver {
 
         let mut uploaded = [Vec::new(), Vec::new()];
         for (own, passes) in passes.into_iter().enumerate() {
-            for (i, (plan, tiles)) in passes.into_iter().enumerate() {
+            for (i, plan) in passes.into_iter().enumerate() {
                 let boards = streets[i].tables.boards.len();
                 let mut index = Vec::with_capacity(plan.locked.len() * boards);
                 for id in &plan.locked {
@@ -232,7 +260,6 @@ impl GpuSolver {
                     lines: d.upload_new(&plan.lines)?,
                     lock_index: d.upload_new(&index)?,
                     plan,
-                    tiles,
                 });
             }
         }
@@ -261,12 +288,14 @@ impl GpuSolver {
             regret,
             sscale,
             rscale,
-            temps: temp_buffers,
+            vectors,
+            river_parts,
+            num_parts,
             locks,
             root_reach,
             root_weights,
             // `chance_factor`: cards that neither player nor the board can hold
-            chance: [0.0, 1.0 / 45.0, 1.0 / 44.0],
+            chance: [1.0, 1.0 / 45.0, 1.0 / 44.0],
             vram_bytes: bytes,
             profile: Default::default(),
             device,
@@ -332,15 +361,21 @@ impl GpuSolver {
         let mut ev = [0.0; 2];
         for (player, ev) in ev.iter_mut().enumerate() {
             self.traverse(player, mode)?;
-            let line = self.passes[player][0].plan.lines[0];
-            let first = line.slots as usize;
-            let mut values = vec![0f32; self.streets[0].tables.stride[player]];
+            let plan = &self.passes[player][0].plan;
+            let slots = if self.streets.len() == 1 {
+                &[0][..]
+            } else {
+                let line = plan.lines[0];
+                &plan.slots[line.slots as usize..][..line.nslots as usize]
+            };
+            let weights = &self.root_weights[player];
+            let mut values = vec![0f32; weights.len()];
             let mut sum = 0.0;
-            for i in first..first + line.nslots as usize {
-                let slot = self.passes[player][0].plan.slots[i] as usize;
+            for &slot in slots {
+                // the root street has a single board
+                let at = slot as usize * values.len();
                 self.device
-                    .download(&self.temps[0].1, slot * values.len(), &mut values)?;
-                let weights = &self.root_weights[player];
+                    .download(&self.vectors[0].cfv, at, &mut values)?;
                 sum += values
                     .iter()
                     .zip(weights)
@@ -353,63 +388,91 @@ impl GpuSolver {
 
     fn traverse(&mut self, own: usize, mode: Mode) -> Result<(), GpuError> {
         let root = &self.root_reach[own ^ 1];
-        self.device.copy(&self.temps[0].0, root, root.bytes())?;
-        self.walk(own, 0, mode)
+        self.device
+            .copy(&self.vectors[0].reach, root, root.bytes())?;
+        let river = self.streets.len() - 1;
+        for i in 0..river {
+            if i > 0 {
+                self.chance(own, i, mode, Kernel::ChanceFwd)?;
+            }
+            self.levels(own, i, mode, true)?;
+        }
+        self.river(own, river, mode)?;
+        for i in (0..river).rev() {
+            self.levels(own, i, mode, false)?;
+            if i > 0 {
+                self.chance(own, i, mode, Kernel::ChanceBwd)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Processes street `i` and the later ones, tile by tile.
-    fn walk(&self, own: usize, i: usize, mode: Mode) -> Result<(), GpuError> {
-        let pass = &self.passes[own][i];
-        for tile in &pass.tiles {
-            let mut p = self.params(own, i, tile, mode);
-            let boards = tile.boards.1 - tile.boards.0;
-            let threads = threads(self.streets[i].tables.stride);
-            let up = (i > 0).then(|| self.streets[i - 1].tables.stride);
+    /// The opponent's nodes of the flop or turn, or the traverser's.
+    fn levels(&self, own: usize, i: usize, mode: Mode, forward: bool) -> Result<(), GpuError> {
+        let plan = &self.passes[own][i].plan;
+        let tables = &self.streets[i].tables;
+        let [so, sp] = [tables.stride[own ^ 1], tables.stride[own]];
+        let mut params = self.params(own, i, mode);
+        let (levels, kernel) = if forward {
+            (&plan.forward, self.kernel_of(mode, FORWARD))
+        } else {
+            (&plan.backward, self.kernel_of(mode, BACKWARD))
+        };
+        for level in levels {
+            (params.node0, params.n_nodes) = (level.node0, level.num_nodes);
+            self.launch(&Launch {
+                kernel,
+                params: &params,
+                blocks: level.num_nodes as usize * tables.boards.len(),
+                threads: threads_for(so.max(sp)),
+                shared: shared_bytes(so, so),
+            })?;
+        }
+        Ok(())
+    }
 
-            if let Some(up) = up {
-                (p.node0, p.n_nodes) = (tile.lines.0 as u32, (tile.lines.1 - tile.lines.0) as u32);
-                self.launch(&Launch {
-                    kernel: Kernel::ChanceFwd,
-                    params: &p,
-                    blocks: p.n_nodes as usize * boards,
-                    threads: threads_for(up[own ^ 1].max(self.streets[i].tables.stride[own ^ 1])),
-                    shared: 4 * (up[own ^ 1] + 4),
-                })?;
-            }
+    /// From the flop to the turn, or back.
+    fn chance(&self, own: usize, i: usize, mode: Mode, kernel: Kernel) -> Result<(), GpuError> {
+        let mut params = self.params(own, i, mode);
+        params.n_nodes = self.passes[own][i].plan.lines.len() as u32;
+        let (boards, p) = match kernel {
+            Kernel::ChanceFwd => (params.n_boards, own ^ 1),
+            _ => (params.up_boards, own),
+        };
+        let stride = |i: usize| self.streets[i].tables.stride[p];
+        let longest = stride(i).max(stride(i - 1));
+        self.launch(&Launch {
+            kernel,
+            params: &params,
+            blocks: (params.n_nodes * boards) as usize,
+            threads: threads_for(longest),
+            shared: 4 * (longest + 4),
+        })
+    }
 
-            let shared = shared_eval(self.streets[i].tables.stride[own ^ 1]);
-            let mut level = |level: &Level, kernel: Kernel| {
-                p.node0 = level.first[tile.lines.0];
-                p.n_nodes = level.first[tile.lines.1] - p.node0;
-                self.launch(&Launch {
-                    kernel,
-                    params: &p,
-                    blocks: p.n_nodes as usize * boards,
-                    threads,
-                    shared,
-                })
-            };
-            let (forward, backward) = self.kernels(i, mode);
-            for l in &pass.plan.forward {
-                level(l, forward)?;
-            }
-            if i + 1 < self.streets.len() {
-                self.walk(own, i + 1, mode)?;
-            }
-            for l in &pass.plan.backward {
-                level(l, backward)?;
-            }
-
-            if let Some(up) = up {
-                (p.node0, p.n_nodes) = (tile.lines.0 as u32, (tile.lines.1 - tile.lines.0) as u32);
-                self.launch(&Launch {
-                    kernel: Kernel::ChanceBwd,
-                    params: &p,
-                    blocks: p.n_nodes as usize * p.n_pboards as usize,
-                    threads: threads_for(up[own]),
-                    shared: 4 * CHANCE_GROUP * (self.streets[i].tables.stride[own] + 4),
-                })?;
-            }
+    fn river(&self, own: usize, i: usize, mode: Mode) -> Result<(), GpuError> {
+        let mut params = self.params(own, i, mode);
+        let lines = self.passes[own][i].plan.lines.len();
+        params.n_nodes = lines as u32;
+        params.n_parts = self.num_parts[own] as u32;
+        let blocks = lines * params.up_boards as usize;
+        let up = params.up_so.max(params.up_sp) as usize;
+        let longest = (params.so.max(params.sp) as usize).max(up);
+        self.launch(&Launch {
+            kernel: self.kernel_of(mode, RIVER),
+            params: &params,
+            blocks: blocks * self.num_parts[own],
+            threads: threads_for(longest),
+            shared: shared_bytes(params.so as usize, longest),
+        })?;
+        if self.num_parts[own] > 1 {
+            self.launch(&Launch {
+                kernel: Kernel::RiverSum,
+                params: &params,
+                blocks,
+                threads: threads_for(params.up_sp as usize),
+                shared: 0,
+            })?;
         }
         Ok(())
     }
@@ -447,30 +510,27 @@ impl GpuSolver {
             .collect())
     }
 
-    fn kernels(&self, i: usize, mode: Mode) -> (Kernel, Kernel) {
+    /// The kernel of a phase: [`FORWARD`], [`BACKWARD`] or [`RIVER`].
+    fn kernel_of(&self, mode: Mode, phase: usize) -> Kernel {
         use Kernel::*;
-        let river = self.streets[i].tables.street == 2;
-        let pick = |i16: [Kernel; 2], f32: [Kernel; 2]| {
-            (if self.compressed { i16 } else { f32 })[river as usize]
+        let [i16, f32] = match mode {
+            Mode::Solve { .. } => [
+                [FwdI16, OwnSolveI16, RiverSolveI16],
+                [FwdF32, OwnSolveF32, RiverSolveF32],
+            ],
+            Mode::Average => [
+                [FwdAvgI16, OwnEvI16, RiverEvI16],
+                [FwdAvgF32, OwnEvF32, RiverEvF32],
+            ],
+            Mode::Best => [
+                [FwdAvgI16, OwnBest, RiverBestI16],
+                [FwdAvgF32, OwnBest, RiverBestF32],
+            ],
         };
-        let average = pick([FwdAvgI16, FwdAvgI16River], [FwdAvgF32, FwdAvgF32River]);
-        match mode {
-            Mode::Solve { .. } => (
-                pick([FwdI16, FwdI16River], [FwdF32, FwdF32River]),
-                pick(
-                    [OwnSolveI16, OwnSolveI16River],
-                    [OwnSolveF32, OwnSolveF32River],
-                ),
-            ),
-            Mode::Average => (
-                average,
-                pick([OwnEvI16, OwnEvI16River], [OwnEvF32, OwnEvF32River]),
-            ),
-            Mode::Best => (average, [OwnBest, OwnBestRiver][river as usize]),
-        }
+        (if self.compressed { i16 } else { f32 })[phase]
     }
 
-    fn params(&self, own: usize, i: usize, tile: &Tile, mode: Mode) -> Params {
+    fn params(&self, own: usize, i: usize, mode: Mode) -> Params {
         let opp = own ^ 1;
         let (pass, t) = (&self.passes[own][i], &self.tables[i]);
         let tables = &self.streets[i].tables;
@@ -479,8 +539,6 @@ impl GpuSolver {
             regret: self.regret.ptr(),
             sscale: self.sscale.ptr(),
             rscale: self.rscale.ptr(),
-            reach: self.temps[i].0.ptr(),
-            cfv: self.temps[i].1.ptr(),
             nodes: pass.nodes.ptr(),
             acts: pass.acts.ptr(),
             slots: pass.slots.ptr(),
@@ -495,29 +553,31 @@ impl GpuSolver {
             gather: t.gather[opp].ptr(),
             back: t.back[own].ptr(),
             back_board: t.back_board.ptr(),
+            first_child: t.first_child.ptr(),
             lock_index: pass.lock_index.ptr(),
             lock_data: self.locks[i].ptr(),
-            board0: tile.boards.0 as u32,
-            n_boards: (tile.boards.1 - tile.boards.0) as u32,
-            pboard0: tile.parents.0 as u32,
-            n_pboards: (tile.parents.1 - tile.parents.0) as u32,
-            total_boards: tables.boards.len() as u32,
+            n_boards: tables.boards.len() as u32,
             so: tables.stride[opp] as u32,
             sp: tables.stride[own] as u32,
-            slot0r: pass.plan.reach_slots[tile.lines.0],
-            slot0c: pass.plan.cfv_slots[tile.lines.0],
             n_cards: tables.num_cards as u32,
-            flags: own as u32,
-            chance: self.chance[tables.street],
+            player: own as u32,
+            chance: self.chance[if i > 0 { tables.street } else { 0 }],
             ..Default::default()
         };
-        if i > 0 {
-            let up = &self.streets[i - 1].tables;
-            p.up_reach = self.temps[i - 1].0.ptr();
-            p.up_cfv = self.temps[i - 1].1.ptr();
-            p.up_boards = up.boards.len() as u32;
-            p.up_so = up.stride[opp] as u32;
-            p.up_sp = up.stride[own] as u32;
+        if tables.street == 2 {
+            p.cfv = self.river_parts.ptr();
+        } else {
+            p.reach = self.vectors[i].reach.ptr();
+            p.cfv = self.vectors[i].cfv.ptr();
+        }
+        if i > 0 || tables.street == 2 {
+            let up = i.saturating_sub(1);
+            let boards = &self.streets[up].tables;
+            p.up_reach = self.vectors[up].reach.ptr();
+            p.up_cfv = self.vectors[up].cfv.ptr();
+            p.up_boards = boards.boards.len() as u32;
+            p.up_so = boards.stride[opp] as u32;
+            p.up_sp = boards.stride[own] as u32;
         }
         if let Mode::Solve { alpha, beta, gamma } = mode {
             (p.alpha, p.beta, p.gamma) = (alpha, beta, gamma);
@@ -817,6 +877,7 @@ impl TableBuffers {
             gather: take(d, &mut t.gather)?,
             back: take(d, &mut t.back)?,
             back_board: d.upload_new(&std::mem::take(&mut t.back_board))?,
+            first_child: d.upload_new(&t.first_child)?,
         })
     }
 }
@@ -863,12 +924,8 @@ fn threads_for(stride: usize) -> usize {
     stride.div_ceil(4).max(1).div_ceil(32) * 32
 }
 
-fn threads(stride: [usize; 2]) -> usize {
-    threads_for(stride[0].max(stride[1]))
-}
-
-/// Device memory that solving `game` needs, in bytes, with the tile size of `config`.
+/// Device memory that solving `game` needs, in bytes.
 pub fn vram_required(game: &PostFlopGame, config: &GpuConfig) -> Result<u64, GpuError> {
     check_supported(game)?;
-    Ok(Layout::new(game, config, u64::MAX)?.bytes)
+    Ok(Layout::new(game, config)?.bytes)
 }

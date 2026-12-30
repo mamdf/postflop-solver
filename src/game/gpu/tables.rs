@@ -24,7 +24,8 @@ pub(super) struct StreetBoards {
     /// Per table row and player, the hands (indices of `private_cards`) in device order.
     pub order: Vec<[Vec<u16>; 2]>,
     pub stride: [usize; 2],
-    /// First board of each board of the parent street, plus the end. Empty on the root street.
+    /// First board of each board of the parent street, plus the end. Empty on the root street,
+    /// but for the river, whose parent is then the same board.
     pub first_child: Vec<u32>,
     /// Cards per parent board in `back`, merged suits included.
     pub num_cards: usize,
@@ -41,7 +42,8 @@ pub(super) struct StreetBoards {
 
 impl StreetBoards {
     pub fn bytes(&self) -> u64 {
-        let mut n = self.boards.len() * 16 + self.back_board.len() * 4;
+        let mut n = self.boards.len() * 16;
+        n += (self.back_board.len() + self.first_child.len()) * 4;
         for p in 0..2 {
             n += 4 * (self.cards[p].len() + self.lohi[p].len() + self.pos[p].len());
             n += 2 * (self.list[p].len() + self.start[p].len());
@@ -143,6 +145,8 @@ pub(super) fn build_streets(game: &PostFlopGame) -> Vec<StreetBoards> {
 
         if let Some((parents, parent_index)) = &parent {
             link_parent(game, &mut s, &streets[*parent_index], parents, &dealt);
+        } else if street == 2 {
+            link_to_itself(&mut s);
         }
 
         if street == 2 {
@@ -286,6 +290,18 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
     }
 }
 
+/// The river kernel starts from a chance node. A game that begins on the river gets one that deals
+/// a single card and keeps every hand in its place.
+fn link_to_itself(s: &mut StreetBoards) {
+    s.first_child = vec![0, 1];
+    s.num_cards = 1;
+    s.back_board = vec![0];
+    for p in 0..2 {
+        s.gather[p] = (0..s.stride[p] as u16).collect();
+        s.back[p] = s.gather[p].clone();
+    }
+}
+
 /// Tables between a street and its parent.
 fn link_parent(
     game: &PostFlopGame,
@@ -333,15 +349,19 @@ fn link_parent(
     s.num_cards = (0..parents.len()).map(cards_of).max().unwrap_or(0);
     let nc = s.num_cards;
 
-    s.back_board = vec![NONE; parents.len() * nc];
+    // child board and card number, so that the cards of the same board are together
+    let mut cards = vec![(NONE, 0); parents.len() * nc];
     for (pb, &(turn, _)) in parents.iter().enumerate() {
         let first = s.first_child[pb];
         let real = first..s.first_child[pb + 1];
         let refs = merged(turn).0.iter().map(|&i| first + i as u32);
-        for (cell, child) in s.back_board[pb * nc..].iter_mut().zip(real.chain(refs)) {
-            *cell = child;
+        let row = &mut cards[pb * nc..(pb + 1) * nc];
+        for (cell, (c, child)) in row.iter_mut().zip(real.chain(refs).enumerate()) {
+            *cell = (child, c);
         }
+        row.sort_unstable();
     }
+    s.back_board = cards.iter().map(|x| x.0).collect();
 
     for p in 0..2 {
         let num_hands = game.private_cards[p].len();
@@ -367,9 +387,9 @@ fn link_parent(
         });
 
         s.back[p] = fill_rows(parents.len() * nc, up_stride, |i, row| {
-            let (pb, c) = (i / nc, i % nc);
+            let pb = i / nc;
             row.fill(stride as u16);
-            let child = s.back_board[i];
+            let (child, c) = cards[i];
             if child == NONE {
                 return;
             }

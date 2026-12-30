@@ -10,8 +10,9 @@ pub(super) const DUMMY_CARD: usize = 52;
 pub(super) const CARD_STARTS: usize = DUMMY_CARD + 2;
 /// Largest number of actions of a node.
 pub(super) const MAX_ACTIONS: usize = 16;
-/// Children that `chance_bwd` holds in shared memory at the same time.
-pub(super) const CHANCE_GROUP: usize = 6;
+/// Largest numbers of reach and value slots of a river program.
+pub(super) const REACH_SLOTS: usize = 24;
+pub(super) const VALUE_SLOTS: usize = 24;
 
 pub(super) const ACT_CHILD: u32 = 0;
 pub(super) const ACT_FOLD: u32 = 1;
@@ -20,6 +21,8 @@ pub(super) const ACT_SHOWDOWN: u32 = 2;
 pub(super) const NODE_FOLD: u32 = 1;
 pub(super) const NODE_SHOWDOWN: u32 = 2;
 pub(super) const NODE_NO_STORE: u32 = 4;
+pub(super) const NODE_OWN: u32 = 8;
+pub(super) const NODE_ADD: u32 = 16;
 
 /// Marks plain structures that are copied to the device byte by byte.
 ///
@@ -71,6 +74,8 @@ pub(super) struct LineDesc {
     pub reach: u32,
     pub slots: u32,
     pub nslots: u32,
+    pub op0: u32,
+    pub nops: u32,
     pub pad: u32,
 }
 
@@ -107,25 +112,20 @@ pub(super) struct Params {
     pub gather: u64,
     pub back: u64,
     pub back_board: u64,
+    pub first_child: u64,
     pub lock_index: u64,
     pub lock_data: u64,
-    pub save: u64,
     pub node0: u32,
     pub n_nodes: u32,
-    pub board0: u32,
     pub n_boards: u32,
-    pub pboard0: u32,
-    pub n_pboards: u32,
     pub up_boards: u32,
-    pub total_boards: u32,
+    pub n_parts: u32,
     pub so: u32,
     pub sp: u32,
     pub up_so: u32,
     pub up_sp: u32,
-    pub slot0r: u32,
-    pub slot0c: u32,
     pub n_cards: u32,
-    pub flags: u32,
+    pub player: u32,
     pub alpha: f32,
     pub beta: f32,
     pub gamma: f32,
@@ -146,27 +146,26 @@ macro_rules! kernels {
 kernels! {
     ChanceFwd = "chance_fwd",
     ChanceBwd = "chance_bwd",
+    RiverSum = "river_sum",
     FwdI16 = "fwd_i16",
-    FwdI16River = "fwd_i16_river",
     FwdF32 = "fwd_f32",
-    FwdF32River = "fwd_f32_river",
     FwdAvgI16 = "fwd_avg_i16",
-    FwdAvgI16River = "fwd_avg_i16_river",
     FwdAvgF32 = "fwd_avg_f32",
-    FwdAvgF32River = "fwd_avg_f32_river",
     OwnSolveI16 = "own_solve_i16",
-    OwnSolveI16River = "own_solve_i16_river",
     OwnSolveF32 = "own_solve_f32",
-    OwnSolveF32River = "own_solve_f32_river",
     OwnEvI16 = "own_ev_i16",
-    OwnEvI16River = "own_ev_i16_river",
     OwnEvF32 = "own_ev_f32",
-    OwnEvF32River = "own_ev_f32_river",
     OwnBest = "own_best",
-    OwnBestRiver = "own_best_river",
+    RiverSolveI16 = "river_solve_i16",
+    RiverSolveF32 = "river_solve_f32",
+    RiverEvI16 = "river_ev_i16",
+    RiverEvF32 = "river_ev_f32",
+    RiverBestI16 = "river_best_i16",
+    RiverBestF32 = "river_best_f32",
 }
 
-/// Shared memory of a `fwd_*` or `own_*` block, in bytes (`struct Shared` in `kernels.cu`).
-pub(super) fn shared_eval(opponent_stride: usize) -> usize {
-    4 * (5 * opponent_stride + 4 * 4 + 2 * CARD_STARTS + 3 * 32)
+/// Shared memory of a block that evaluates terminal nodes, in bytes (`struct Shared` in
+/// `kernels.cu`). `largest`: the longest hand vector that the block handles.
+pub(super) fn shared_bytes(opponent_stride: usize, largest: usize) -> usize {
+    4 * (largest + 3 * opponent_stride + 12 + 2 * CARD_STARTS + 2 * 32)
 }

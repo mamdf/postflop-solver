@@ -27,8 +27,16 @@ enum {
     NODE_FOLD = 1,      // an action is a fold
     NODE_SHOWDOWN = 2,  // an action goes to showdown
     NODE_NO_STORE = 4,  // all-in run-out: a showdown without a decision
+    NODE_OWN = 8,       // the traverser acts (river programs)
+    NODE_ADD = 16,      // add to the output slot instead of writing it (river programs)
 };
 
+// Largest numbers of reach and value slots of a river program.
+#define PFS_REACH_SLOTS 24
+#define PFS_VALUE_SLOTS 24
+
+// Slots of the flop and turn are vectors in `Params::reach` and `Params::cfv`, one per board.
+// Those of the river are private to the block that walks the river tree.
 struct NodeDesc {
     u64 store;   // first element of board 0 in the strategy and regret arrays
     u32 scale;   // first scale of board 0
@@ -47,7 +55,8 @@ struct NodeDesc {
 
 struct ActDesc {
     u32 kind;  // ACT_*
-    u32 a;     // opponent node: reach slot to write. Own node: first entry of the slot list
+    u32 a;     // opponent node: reach slot to write. Own node: first entry of the slot list, or
+               // on the river the value slot
     u32 b;     // own node: number of entries
     u32 pad;
 };
@@ -59,6 +68,8 @@ struct LineDesc {
     u32 reach;     // reach slot of the root
     u32 slots;     // cfv slots that add up to the root's values
     u32 nslots;
+    u32 op0;       // river program: its nodes, in the order in which they run
+    u32 nops;
     u32 pad;
 };
 
@@ -83,21 +94,17 @@ struct Params {
     // Chance tables.
     u64 gather;                   // u16: hand of the parent street, per board
     u64 back;                     // u16: hand of the child board, per parent board and card
-    u64 back_board;               // u32: child board, per parent board and card
+    u64 back_board;               // u32: child board, per parent board and card, ascending
+    u64 first_child;              // u32: per parent board, and the end
     // Locks: row of `lock_data` per node row and board.
     u64 lock_index, lock_data;
-    // Counterfactual values to keep (final pass only).
-    u64 save;
-    u32 node0, n_nodes;
-    u32 board0, n_boards;         // boards of this launch, which are also the ones of the buffers
-    u32 pboard0, n_pboards;       // parent boards of this launch
-    u32 up_boards;                // boards of the parent buffers
-    u32 total_boards;             // boards of the street (lock table rows)
+    u32 node0, n_nodes;           // nodes, or lines, of this launch
+    u32 n_boards, up_boards;      // boards of the street and of its parent
+    u32 n_parts;                  // blocks that share the river cards of a line and turn card
     u32 so, sp;                   // hand strides: opponent, traverser
     u32 up_so, up_sp;
-    u32 slot0r, slot0c;           // first slots held by the buffers
     u32 n_cards;                  // cards per parent board in the `back` tables
-    u32 flags;
+    u32 player;                   // traverser
     float alpha, beta, gamma;
     float chance;                 // 1 / number of cards the chance node can deal
 };
