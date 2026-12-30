@@ -4,6 +4,7 @@ use super::abi::*;
 use super::cuda::Cuda;
 use super::GpuError;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub(super) enum Device {
@@ -49,6 +50,25 @@ impl Drop for Buffer {
     }
 }
 
+/// Contents of the constant memory of a launch. Each bank keeps the last one that it was given.
+pub(super) struct Constants {
+    pub id: u64,
+    pub bank: usize,
+    pub buffer: Buffer,
+}
+
+impl Constants {
+    pub fn new(device: &Device, bank: usize, words: &[u32]) -> Result<Self, GpuError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        assert!(words.len() <= CONSTANTS);
+        Ok(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            bank,
+            buffer: device.upload_new(words)?,
+        })
+    }
+}
+
 /// Launches, blocks and seconds per kernel.
 pub(super) type Profile = std::collections::BTreeMap<&'static str, (usize, usize, f64)>;
 
@@ -58,6 +78,7 @@ pub(super) struct Launch<'a> {
     pub blocks: usize,
     pub threads: usize,
     pub shared: usize,
+    pub constants: Option<&'a Constants>,
 }
 
 impl Device {

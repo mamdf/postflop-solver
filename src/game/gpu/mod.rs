@@ -12,6 +12,7 @@ mod engine;
 #[cfg(feature = "gpu-host")]
 mod host;
 mod plan;
+mod river;
 mod tables;
 
 #[cfg(all(test, feature = "gpu-host"))]
@@ -50,7 +51,7 @@ impl Default for GpuConfig {
             device: 0,
             max_vram: None,
             vram_reserve: 1 << 30,
-            river_blocks: 8192,
+            river_blocks: 4096,
             compression: true,
             #[cfg(feature = "gpu-host")]
             host: false,

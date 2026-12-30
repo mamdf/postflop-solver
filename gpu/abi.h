@@ -30,12 +30,8 @@ enum {
     NODE_FOLD = 1,      // an action is a fold
     NODE_SHOWDOWN = 2,  // an action goes to showdown
     NODE_OWN = 8,       // the traverser acts (river programs)
-    NODE_ADD = 16,      // add to the output slot instead of writing it (river programs)
+    NODE_ADD = 16,      // add to the output vector instead of writing it (river programs)
 };
-
-// Largest number of vectors that a river program holds at once.
-#define PFS_RIVER_SLOTS 64
-#define PFS_NO_SLOT 0xff
 
 // A node of the flop or turn. Slots are vectors in `Params::reach` and `Params::cfv`, one per board.
 struct NodeDesc {
@@ -61,18 +57,37 @@ struct ActDesc {
     u32 pad;
 };
 
-// A node of the river. Slots are vectors in the shared memory of the block that walks the tree.
+// The river program of a launch, in constant memory:
+//   u32 per group of lines, and the end: its first line
+//   u32 per turn board, and the end: its first river board
+//   RiverLine[], RiverOp[]
+// The compiler knows that constants are the same for every thread, and keeps what comes from them
+// out of the registers of the threads.
+#define PFS_CONSTANTS 16384  // words
+
+// A vector is a place in the shared memory of the block, in units of 16 bytes.
+#define PFS_NO_VECTOR 0xffff
+
+// A node of the river. With more than PFS_OP_ACTIONS actions, the next entry has the vectors of the
+// others (u16).
+#define PFS_OP_ACTIONS 4
 struct RiverOp {
+    u8 na, flags;
+    u8 fold, show;             // actions that end the hand. 255: none
+    u16 reach;                 // the opponent's reach
+    u16 cfv;                   // where the values go, PFS_NO_VECTOR when the node has none
+    u16 acts[PFS_OP_ACTIONS];  // reach of each action (opponent) or its values (traverser)
     u64 regret, strat, scale;  // addresses of board 0
-    i32 lock;
     u32 step;                  // elements per board
+    i32 lock;
     float af, aw, al, at;
-    u8 acts[PFS_MAX_ACTIONS];  // ACT_* << 6 | slot to write (opponent) or to read (traverser)
-    u8 reach;                  // slot of the opponent's reach
-    u8 cfv;                    // output slot, PFS_NO_SLOT when the node writes none
-    u8 na;
-    u8 flags;
-    u32 pad[3];
+};
+
+struct RiverLine {
+    u32 up_reach, up_cfv, index;  // as in `LineDesc`, and the position in the list of lines
+    u32 op0, nops;                // entries of `RiverOp`
+    u16 reach, cfv;               // vectors of the root
+    u32 pad[2];
 };
 
 // A subtree that begins at a street's first decision (or at an all-in run-out).
@@ -80,11 +95,9 @@ struct LineDesc {
     u32 up_reach;  // reach slot of the chance node, in the parent street
     u32 up_cfv;    // cfv slot of the chance node, in the parent street
     u32 reach;     // reach slot of the root
-    u32 slots;     // cfv slots that add up to the root's values; on the river, the slot of the root
+    u32 slots;     // cfv slots that add up to the root's values
     u32 nslots;
-    u32 op0;       // river program: its nodes, in the order in which they run
-    u32 nops;
-    u32 pad;
+    u32 pad[3];
 };
 
 // An all-in on the turn or before: a line of the river without decisions. The river cards are
@@ -112,7 +125,10 @@ struct Params {
     // Temporaries of the street being processed and of its parent.
     u64 reach, cfv, up_reach, up_cfv;
     // Descriptors.
-    u64 nodes, acts, slots, lines, groups, boards;
+    u64 nodes, acts, slots, lines, boards;
+    u64 constants;                // only for the host build
+    u32 c_boards, c_lines, c_ops; // parts of the river program, in words
+    u32 sh_folds;                 // values of the folds, in words
     // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`). Positions are byte offsets in
     // arrays of 32-bit words.
     u64 cards_own, cards_opp;     // u32: 8 * c1 | 8 * c2 << 16
@@ -125,7 +141,6 @@ struct Params {
     u64 gather;                   // u16: hand of the parent street, per board
     u64 back;                     // u16: hand of the child board, per parent board and card
     u64 back_board;               // u32: child board, per parent board and card, ascending
-    u64 first_child;              // u32: per parent board, and the end
     // Equity tables: per turn board, hand of the traverser and hand of the opponent, the river cards
     // that win (u8) and that lose (u8, plus 128 when the hands share no card).
     u64 equity, runs;
@@ -140,7 +155,7 @@ struct Params {
     u32 up_so, up_sp;
     u32 n_cards;                  // cards per parent board in the `back` tables
     u32 player;                   // traverser
-    u32 sh_s, sh_slots, sh_slot;  // shared memory: see `Shared`
+    u32 sh_s;                     // shared memory: see `Shared`
     float alpha, beta;            // discounts of the positive and negative regrets
     float keep, gain;             // new strategy sum = stored * keep + strategy * gain
     float chance;                 // 1 / number of turn cards, for `chance_fwd`

@@ -3,6 +3,7 @@
 use super::abi::*;
 use super::device::*;
 use super::plan::*;
+use super::river::{programs, Place, Program};
 use super::tables::StreetBoards;
 use super::*;
 use crate::interface::*;
@@ -24,14 +25,14 @@ struct TableBuffers {
     gather: [Buffer; 2],
     back: [Buffer; 2],
     back_board: Buffer,
-    first_child: Buffer,
 }
 
 /// Node lists of a street for one traverser, on the device.
 struct PassBuffers {
     plan: StreetPass,
     nodes: Buffer,
-    groups: Buffer,
+    /// River only.
+    programs: Vec<Program>,
     acts: Buffer,
     slots: Buffer,
     lines: Buffer,
@@ -122,10 +123,6 @@ impl Split {
         let parts = blocks.div_ceil(groups.len() - 1).clamp(1, cards);
         Self { groups, parts }
     }
-
-    fn blocks(&self) -> usize {
-        (self.groups.len() - 1) * self.parts
-    }
 }
 
 /// The node lists and sizes of a game, before anything is allocated.
@@ -138,8 +135,8 @@ struct Layout {
     river_parts: usize,
     /// Bytes of the equity table of each traverser.
     equity: [usize; 2],
-    /// Shared memory of a river block.
-    shared: usize,
+    /// Shared memory of a river block, for each traverser.
+    shared: [SharedLayout; 2],
     compressed: bool,
     bytes: u64,
 }
@@ -157,7 +154,7 @@ impl Layout {
             for street in &tree.streets {
                 let slots = up.as_ref().map(|(r, c)| (&r[..], &c[..]));
                 if street.tables.street == 2 {
-                    passes.push(StreetPass::build_river(game, street, own, slots)?);
+                    passes.push(StreetPass::build_river(game, street, own, slots));
                 } else {
                     let (pass, reach, cfv) = StreetPass::build(game, street, own, slots);
                     up = Some((reach, cfv));
@@ -169,7 +166,8 @@ impl Layout {
         let river = tree.streets.len() - 1;
         let mut vectors = vec![[0; 2]; river.max(1)];
         let mut split = [Split::default(), Split::default()];
-        let (mut river_parts, mut shared) = (0, 0);
+        let mut river_parts = 0;
+        let mut shared = [SharedLayout::default(); 2];
         for own in 0..2 {
             let streets = &tree.streets;
             let [so, sp] = [own ^ 1, own].map(|p| move |i: usize| streets[i].tables.stride[p]);
@@ -192,7 +190,7 @@ impl Layout {
                 children.unwrap_or(1) as usize,
             );
             let up = river.saturating_sub(1);
-            shared = shared.max(river_shared(pass, so(river), sp(river), so(up)).bytes);
+            shared[own] = river_shared(pass, so(river), sp(river), so(up));
             if split[own].parts > 1 {
                 let up = sp(up);
                 river_parts = river_parts.max(pass.lines.len() * parents * split[own].parts * up);
@@ -250,7 +248,7 @@ impl GpuSolver {
         let device = open(config)?;
         let budget = config.budget(&device)?;
         let layout = Layout::new(game, config)?;
-        if layout.shared > device.max_shared() {
+        if layout.shared.iter().any(|s| s.bytes > device.max_shared()) {
             return Err(GpuError::Unsupported(
                 "the river tree has too many bet sizes for these ranges".into(),
             ));
@@ -272,9 +270,9 @@ impl GpuSolver {
             split,
             river_parts,
             equity,
+            shared,
             compressed,
             bytes,
-            ..
         } = layout;
         let Tree {
             mut streets,
@@ -325,32 +323,33 @@ impl GpuSolver {
                         *pay *= chance;
                     }
                 }
-                for op in &mut plan.ops {
-                    let own_node = op.flags as u32 & NODE_OWN != 0;
-                    let player = if own_node { own } else { own ^ 1 };
-                    op.step = op.na as u32 * streets[i].tables.stride[player] as u32;
-                    op.regret = regret.ptr() + element * op.regret;
-                    op.strat = strat.ptr() + element * op.strat;
-                    op.scale = rscale.ptr() + 4 * op.scale;
-                    for pay in [&mut op.af, &mut op.aw, &mut op.al, &mut op.at] {
-                        *pay *= chance;
-                    }
+                for step in plan.programs.iter_mut().flat_map(|line| &mut line.steps) {
+                    step.pay = step.pay.map(|pay| pay * chance);
                 }
+                let place = |step: &RiverStep| {
+                    let own_node = step.flags & NODE_OWN != 0;
+                    let player = if own_node { own } else { own ^ 1 };
+                    Place {
+                        regret: regret.ptr() + element * step.store,
+                        strat: strat.ptr() + element * step.store,
+                        scale: rscale.ptr() + 4 * step.scale,
+                        step: (step.acts.len() * streets[i].tables.stride[player]) as u32,
+                    }
+                };
+                let programs = if plan.programs.is_empty() {
+                    Vec::new()
+                } else {
+                    let first_child = &streets[i].tables.first_child;
+                    let groups = &split[own].groups;
+                    programs(d, own, &plan, groups, first_child, &shared[own], place)?
+                };
                 let mut index = Vec::with_capacity(plan.locked.len() * boards);
                 for id in &plan.locked {
                     index.extend_from_slice(&lock_rows[i][id]);
                 }
                 uploaded[own].push(PassBuffers {
-                    nodes: if plan.ops.is_empty() {
-                        d.upload_new(&plan.nodes)?
-                    } else {
-                        d.upload_new(&plan.ops)?
-                    },
-                    groups: d.upload_new(if plan.ops.is_empty() {
-                        &[]
-                    } else {
-                        &split[own].groups
-                    })?,
+                    nodes: d.upload_new(&plan.nodes)?,
+                    programs,
                     acts: d.upload_new(&plan.acts)?,
                     slots: d.upload_new(&plan.slots)?,
                     lines: d.upload_new(&plan.lines)?,
@@ -415,6 +414,7 @@ impl GpuSolver {
                 blocks: params.up_boards as usize * (params.up_sp as usize).div_ceil(threads),
                 threads,
                 shared: 2 * row,
+                constants: None,
             })?;
         }
         self.device.sync()
@@ -545,7 +545,8 @@ impl GpuSolver {
         } else {
             (&plan.backward, self.kernel_of(mode, BACKWARD))
         };
-        let shared = params.use_shared(SharedLayout::new(so, so, 0, 0));
+        let shared = SharedLayout::new(so, so, 0);
+        params.sh_s = shared.s as u32;
         for level in levels {
             (params.node0, params.n_nodes) = (level.node0, level.num_nodes);
             self.launch(&Launch {
@@ -553,7 +554,8 @@ impl GpuSolver {
                 params: &params,
                 blocks: level.num_nodes as usize * tables.boards.len(),
                 threads: threads_for(so.max(sp)),
-                shared,
+                shared: shared.bytes,
+                constants: None,
             })?;
         }
         Ok(())
@@ -575,6 +577,7 @@ impl GpuSolver {
             blocks: (params.n_nodes * boards) as usize,
             threads: threads_for(longest),
             shared: 4 * (longest + 4),
+            constants: None,
         })
     }
 
@@ -586,22 +589,29 @@ impl GpuSolver {
         let general = params.alpha == 0.0 || !plan.locked.is_empty();
         params.n_nodes = lines as u32;
         let split = &self.split[own];
-        params.n_groups = split.groups.len() as u32 - 1;
         params.n_parts = split.parts as u32;
         let [so, sp, uso, usp] =
             [params.so, params.sp, params.up_so, params.up_sp].map(|x| x as usize);
-        let shared = params.use_shared(river_shared(plan, so, sp, uso));
-        self.launch(&Launch {
-            kernel: match self.kernel_of(mode, RIVER) {
-                Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
-                Kernel::RiverSolveF32 if general => Kernel::RiverGeneralF32,
-                kernel => kernel,
-            },
-            params: &params,
-            blocks: split.blocks() * params.up_boards as usize,
-            threads: threads_for(so.max(sp).max(uso).max(usp)),
-            shared,
-        })?;
+        let shared = river_shared(plan, so, sp, uso);
+        (params.sh_s, params.sh_folds) = (shared.s as u32, shared.folds as u32);
+        for program in &self.passes[own][i].programs {
+            params.constants = program.constants.buffer.ptr();
+            params.n_groups = program.num_groups;
+            (params.c_boards, params.c_lines, params.c_ops) =
+                (program.boards, program.lines, program.ops);
+            self.launch(&Launch {
+                kernel: match self.kernel_of(mode, RIVER) {
+                    Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
+                    Kernel::RiverSolveF32 if general => Kernel::RiverGeneralF32,
+                    kernel => kernel,
+                },
+                params: &params,
+                blocks: program.num_groups as usize * split.parts * params.up_boards as usize,
+                threads: threads_for(so.max(sp).max(uso).max(usp)),
+                shared: shared.bytes,
+                constants: Some(&program.constants),
+            })?;
+        }
         if split.parts > 1 {
             self.launch(&Launch {
                 kernel: Kernel::RiverSum,
@@ -609,6 +619,7 @@ impl GpuSolver {
                 blocks: lines * params.up_boards as usize,
                 threads: threads_for(usp),
                 shared: 0,
+                constants: None,
             })?;
         }
         Ok(())
@@ -633,6 +644,7 @@ impl GpuSolver {
             blocks: params.up_boards as usize * params.n_groups as usize * hands.div_ceil(threads),
             threads,
             shared: 4 * RUN_LINES * row,
+            constants: None,
         })
     }
 
@@ -701,7 +713,6 @@ impl GpuSolver {
             acts: pass.acts.ptr(),
             slots: pass.slots.ptr(),
             lines: pass.lines.ptr(),
-            groups: pass.groups.ptr(),
             boards: t.boards.ptr(),
             cards_own: t.cards[own].ptr(),
             cards_opp: t.cards[opp].ptr(),
@@ -713,7 +724,6 @@ impl GpuSolver {
             gather: t.gather[opp].ptr(),
             back: t.back[own].ptr(),
             back_board: t.back_board.ptr(),
-            first_child: t.first_child.ptr(),
             equity: self.equity[own].ptr(),
             runs: pass.runs.ptr(),
             back_opp: t.back[opp].ptr(),
@@ -1041,7 +1051,6 @@ impl TableBuffers {
             gather: take(d, &mut t.gather)?,
             back: take(d, &mut t.back)?,
             back_board: d.upload_new(&std::mem::take(&mut t.back_board))?,
-            first_child: d.upload_new(&t.first_child)?,
         })
     }
 }
@@ -1093,7 +1102,7 @@ fn lock_table(
 
 fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> SharedLayout {
     let longest = so.max(sp);
-    SharedLayout::new(so, longest.max(up_so), plan.river_slots, longest)
+    SharedLayout::new(longest, longest.max(up_so), plan.river_slots)
 }
 
 /// Threads of a block: each one handles four hands.

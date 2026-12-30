@@ -16,6 +16,8 @@
 #define UNROLL(N) _Pragma("unroll (N ? N : 1)")
 #define UNROLL_ALL _Pragma("unroll")
 extern __shared__ u32 pfs_shared[];
+__constant__ __align__(16) u32 pfs_constants[PFS_CONSTANTS];
+#define CONSTANTS(p) pfs_constants
 #define KERNEL(name, body) \
     extern "C" __global__ void name(Params p) { body(p, blockIdx.x, blockDim.x, pfs_shared); }
 
@@ -74,6 +76,13 @@ FN float to_f(u32 a) { return __uint2float_rn(a); }
 FN void shared_add(u32* p, u32 v) { atomicAdd(p, v); }
 
 FN float fma_(float a, float b, float c) { return __fmaf_rn(a, b, c); }
+
+// The same value, of which the compiler knows nothing. Without it, what is computed from a value
+// that does not change in a loop goes out of the loop, and takes registers that are not there.
+FN u32 opaque(u32 x) {
+    asm volatile("" : "+r"(x));
+    return x;
+}
 FN u32 bits(float a) { return __float_as_uint(a); }
 
 // Sum over the block. `tmp` holds a word per warp and must be free from the previous `SYNC` to the
@@ -140,6 +149,7 @@ FN void warp_max(LV<float>& x, u32) {
 #define KERNEL(name, body) \
     static void name(const Params& p, u32 block, u32 threads, u32* mem) { body(p, block, threads, mem); }
 #define PFS_HOST_THREADS 1024
+#define CONSTANTS(p) ptr<u32>(p.constants)
 
 template <class T>
 struct LV {
@@ -176,6 +186,7 @@ FN float to_f(u32 a) { return (float)a; }
 FN void shared_add(u32* p, u32 v) { *p += v; }
 
 FN float fma_(float a, float b, float c) { return a * b + c; }
+FN u32 opaque(u32 x) { return x; }
 FN u32 bits(float a) { u32 r; memcpy(&r, &a, sizeof r); return r; }
 
 FN void block_add(LV<u32>& x, u32* out, u32 threads) {

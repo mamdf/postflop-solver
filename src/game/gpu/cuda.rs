@@ -55,6 +55,7 @@ api! {
     ctx_set = "cuCtxSetCurrent"(Handle);
     ctx_sync = "cuCtxSynchronize"();
     module_load = "cuModuleLoadDataEx"(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
+    module_global = "cuModuleGetGlobal_v2"(*mut u64, *mut usize, Handle, *const c_char);
     module_function = "cuModuleGetFunction"(*mut Handle, Handle, *const c_char);
     mem_info = "cuMemGetInfo_v2"(*mut usize, *mut usize);
     mem_alloc = "cuMemAlloc_v2"(*mut u64, usize);
@@ -88,11 +89,22 @@ const STAGING: usize = 32 << 20;
 pub(super) struct Cuda {
     api: Api,
     context: Handle,
-    kernels: Vec<Handle>,
+    banks: Mutex<Vec<Bank>>,
     name: String,
     max_shared: usize,
     staging: Mutex<*mut c_void>,
 }
+
+/// The kernels, with a constant memory of their own. There is a bank per traverser, so that the
+/// river programs of a game stay in place.
+struct Bank {
+    kernels: Vec<Handle>,
+    constants: u64,
+    /// `Constants::id` of what is there.
+    loaded: u64,
+}
+
+pub(super) const BANKS: usize = 2;
 
 unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
@@ -158,12 +170,15 @@ impl Cuda {
             let mut cuda = Self {
                 api,
                 context,
-                kernels: Vec::new(),
+                banks: Mutex::new(Vec::new()),
                 name,
                 max_shared: max_shared as usize,
                 staging: Mutex::new(std::ptr::null_mut()),
             };
-            cuda.load_kernels()?;
+            for _ in 0..BANKS {
+                let bank = cuda.load_kernels()?;
+                cuda.banks.get_mut().unwrap().push(bank);
+            }
             let mut staging = std::ptr::null_mut();
             cuda.check(
                 "cuMemAllocHost",
@@ -174,7 +189,7 @@ impl Cuda {
         }
     }
 
-    unsafe fn load_kernels(&mut self) -> Result<(), GpuError> {
+    unsafe fn load_kernels(&self) -> Result<Bank, GpuError> {
         // a copy, because the image must be aligned
         let file = std::env::var("PFS_KERNELS")
             .ok()
@@ -201,6 +216,17 @@ impl Cuda {
                 log.trim_end_matches('\0').trim()
             )));
         }
+        let mut bank = Bank {
+            kernels: Vec::new(),
+            constants: 0,
+            loaded: 0,
+        };
+        let mut size = 0;
+        let symbol = c"pfs_constants";
+        let code =
+            (self.api.module_global)(&mut bank.constants, &mut size, module, symbol.as_ptr());
+        self.check("cuModuleGetGlobal", code)?;
+        assert_eq!(size, 4 * CONSTANTS);
         for name in KERNELS {
             let symbol = CString::new(*name).unwrap();
             let mut function = std::ptr::null_mut();
@@ -210,9 +236,9 @@ impl Cuda {
             let max = self.max_shared as c_int;
             let code = (self.api.function_attribute)(function, MAX_DYNAMIC_SHARED_SIZE, max);
             self.check("cuFuncSetAttribute", code)?;
-            self.kernels.push(function);
+            bank.kernels.push(function);
         }
-        Ok(())
+        Ok(bank)
     }
 
     fn check(&self, what: &str, code: CuResult) -> Result<(), GpuError> {
@@ -310,10 +336,21 @@ impl Cuda {
 
     pub fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
         self.bind()?;
+        // Held until the launch is in the queue: another solver may want other constants.
+        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        let bank = &mut banks[launch.constants.map_or(0, |c| c.bank)];
+        if let Some(constants) = launch.constants {
+            if bank.loaded != constants.id {
+                bank.loaded = 0;
+                let buffer = &constants.buffer;
+                self.copy(bank.constants, buffer.ptr(), buffer.bytes())?;
+                bank.loaded = constants.id;
+            }
+        }
         let mut args = [launch.params as *const Params as *mut c_void];
         let code = unsafe {
             (self.api.launch)(
-                self.kernels[launch.kernel as usize],
+                bank.kernels[launch.kernel as usize],
                 launch.blocks as c_uint,
                 1,
                 1,

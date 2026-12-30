@@ -9,9 +9,11 @@ pub(super) const DUMMY_CARD: usize = 52;
 pub(super) const ALL_CARDS: usize = 53;
 /// Largest number of actions of a node.
 pub(super) const MAX_ACTIONS: usize = 16;
-/// Largest number of vectors that a river program holds at once.
-pub(super) const RIVER_SLOTS: usize = 64;
-pub(super) const NO_SLOT: u8 = u8::MAX;
+/// Words of constant memory of a river program.
+pub(super) const CONSTANTS: usize = 16384;
+/// Actions of a `RiverOp`; the others go in the next one.
+pub(super) const OP_ACTIONS: usize = 4;
+pub(super) const NO_VECTOR: u16 = u16::MAX;
 
 /// Lines that a block of the run-out kernels handles.
 pub(super) const RUN_LINES: usize = 8;
@@ -39,6 +41,7 @@ unsafe impl Pod for NodeDesc {}
 unsafe impl Pod for ActDesc {}
 unsafe impl Pod for LineDesc {}
 unsafe impl Pod for RiverOp {}
+unsafe impl Pod for RiverLine {}
 unsafe impl Pod for RunDesc {}
 unsafe impl Pod for BoardDesc {}
 
@@ -72,21 +75,35 @@ pub(super) struct ActDesc {
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub(super) struct RiverOp {
+    pub na: u8,
+    pub flags: u8,
+    pub fold: u8,
+    pub show: u8,
+    pub reach: u16,
+    pub cfv: u16,
+    pub acts: [u16; OP_ACTIONS],
     pub regret: u64,
     pub strat: u64,
     pub scale: u64,
-    pub lock: i32,
     pub step: u32,
+    pub lock: i32,
     pub af: f32,
     pub aw: f32,
     pub al: f32,
     pub at: f32,
-    pub acts: [u8; MAX_ACTIONS],
-    pub reach: u8,
-    pub cfv: u8,
-    pub na: u8,
-    pub flags: u8,
-    pub pad: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(super) struct RiverLine {
+    pub up_reach: u32,
+    pub up_cfv: u32,
+    pub index: u32,
+    pub op0: u32,
+    pub nops: u32,
+    pub reach: u16,
+    pub cfv: u16,
+    pub pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -97,9 +114,7 @@ pub(super) struct LineDesc {
     pub reach: u32,
     pub slots: u32,
     pub nslots: u32,
-    pub op0: u32,
-    pub nops: u32,
-    pub pad: u32,
+    pub pad: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,8 +162,12 @@ pub(super) struct Params {
     pub acts: u64,
     pub slots: u64,
     pub lines: u64,
-    pub groups: u64,
     pub boards: u64,
+    pub constants: u64,
+    pub c_boards: u32,
+    pub c_lines: u32,
+    pub c_ops: u32,
+    pub sh_folds: u32,
     pub cards_own: u64,
     pub cards_opp: u64,
     pub same_own: u64,
@@ -159,7 +178,6 @@ pub(super) struct Params {
     pub gather: u64,
     pub back: u64,
     pub back_board: u64,
-    pub first_child: u64,
     pub equity: u64,
     pub runs: u64,
     pub back_opp: u64,
@@ -180,8 +198,6 @@ pub(super) struct Params {
     pub n_cards: u32,
     pub player: u32,
     pub sh_s: u32,
-    pub sh_slots: u32,
-    pub sh_slot: u32,
     pub alpha: f32,
     pub beta: f32,
     pub keep: f32,
@@ -227,38 +243,50 @@ kernels! {
     RiverBestF32 = "river_best_f32",
 }
 
-/// Shared memory of a block that evaluates terminal nodes, in words (`struct Shared` in
-/// `kernels.cu`).
+/// Shared memory of a block that evaluates terminal nodes (`struct Shared` in `kernels.cu`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SharedLayout {
+    /// First word of `Shared::s`, where the river also leaves the values of the showdowns.
     pub s: usize,
+    /// First word of the values of the folds.
+    pub folds: usize,
+    /// First word and length of the vectors of a river program.
     pub slots: usize,
     pub slot: usize,
     pub bytes: usize,
 }
 
 impl SharedLayout {
-    /// `largest`: the longest vector that goes through `Shared::x`. `slots` river vectors of length
-    /// `slot`.
-    pub fn new(opponent_stride: usize, largest: usize, slots: usize, slot: usize) -> Self {
+    /// For vectors of up to `stride` hands. `largest`: the longest vector that goes through
+    /// `Shared::x`. `slots`: vectors of the river program.
+    pub fn new(stride: usize, largest: usize, slots: usize) -> Self {
         let x = 32 + 4 * (ALL_CARDS + 1);
         let s = x + largest + 4;
-        let first = s + 2 * opponent_stride + 4;
+        let first = s + 2 * stride + 4;
         Self {
             s,
+            folds: s + stride,
             slots: first,
-            slot,
-            bytes: 4 * (first + slots * slot),
+            slot: stride,
+            bytes: 4 * (first + slots * stride),
         }
+    }
+
+    /// A slot as the kernels name it.
+    pub fn vector(&self, slot: usize) -> u16 {
+        vector_at(self.slots + slot * self.slot)
+    }
+
+    pub fn show_values(&self) -> u16 {
+        vector_at(self.s)
+    }
+
+    pub fn fold_values(&self) -> u16 {
+        vector_at(self.folds)
     }
 }
 
-impl Params {
-    /// Sets the layout of the shared memory. Gives its size in bytes.
-    pub fn use_shared(&mut self, layout: SharedLayout) -> usize {
-        self.sh_s = layout.s as u32;
-        self.sh_slots = layout.slots as u32;
-        self.sh_slot = layout.slot as u32;
-        layout.bytes
-    }
+fn vector_at(word: usize) -> u16 {
+    debug_assert!(word % 4 == 0);
+    u16::try_from(word / 4).expect("shared memory is below 1 MB")
 }
