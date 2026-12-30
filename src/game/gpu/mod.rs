@@ -51,7 +51,7 @@ impl Default for GpuConfig {
             device: 0,
             max_vram: None,
             vram_reserve: 1 << 30,
-            river_blocks: 4096,
+            river_blocks: 8192,
             compression: true,
             #[cfg(feature = "gpu-host")]
             host: false,

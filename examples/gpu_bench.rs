@@ -199,6 +199,8 @@ fn main() {
             exploitability / spot.pot as f32 * 100.0,
             start.elapsed().as_secs_f64() * 1e3
         );
+        let ev = solver.current_ev().unwrap();
+        println!("  GPU: EV of the first player: {:.4}", ev[0]);
         if profile {
             for (kernel, launches, blocks, seconds) in solver.profile_step(iterations).unwrap() {
                 let ms = seconds * 1e3;
@@ -233,5 +235,7 @@ fn main() {
             "  CPU: exploitability after {cpu_iterations}: {:.4}% of the pot",
             compute_exploitability(&game) / spot.pot as f32 * 100.0
         );
+        let ev = compute_current_ev(&game);
+        println!("  CPU: EV of the first player: {:.4}", ev[0]);
     }
 }

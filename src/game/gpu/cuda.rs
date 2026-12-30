@@ -79,8 +79,11 @@ const SCHED_BLOCKING_SYNC: c_uint = 4;
 const COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 const MAX_DYNAMIC_SHARED_SIZE: c_int = 8;
+const JIT_MAX_REGISTERS: c_int = 0;
 const JIT_ERROR_LOG_BUFFER: c_int = 5;
 const JIT_ERROR_LOG_BUFFER_SIZE: c_int = 6;
+/// Registers per thread when the driver compiles the kernels, as in `gpu/build.sh`.
+const MAX_REGISTERS: usize = 96;
 
 /// Bytes moved per copy: the size of the page-locked bounce buffer.
 const STAGING: usize = 32 << 20;
@@ -191,15 +194,20 @@ impl Cuda {
 
     unsafe fn load_kernels(&self) -> Result<Bank, GpuError> {
         // a copy, because the image must be aligned
-        let file = std::env::var("PFS_KERNELS")
-            .ok()
-            .and_then(|path| std::fs::read(path).ok());
-        let bytes = file.as_deref().unwrap_or(KERNELS_IMAGE);
+        let bytes = KERNELS_IMAGE;
         let mut image = vec![0u64; bytes.len().div_ceil(8)];
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), image.as_mut_ptr() as *mut u8, bytes.len());
         let mut log = vec![0u8; 8192];
-        let mut options = [JIT_ERROR_LOG_BUFFER, JIT_ERROR_LOG_BUFFER_SIZE];
-        let mut values = [log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
+        let mut options = [
+            JIT_ERROR_LOG_BUFFER,
+            JIT_ERROR_LOG_BUFFER_SIZE,
+            JIT_MAX_REGISTERS,
+        ];
+        let mut values = [
+            log.as_mut_ptr() as *mut c_void,
+            log.len() as *mut c_void,
+            MAX_REGISTERS as *mut c_void,
+        ];
         let mut module = std::ptr::null_mut();
         let code = (self.api.module_load)(
             &mut module,

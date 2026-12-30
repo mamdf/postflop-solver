@@ -86,10 +86,7 @@ FN u32 opaque(u32 x) {
 FN u32 bits(float a) { return __float_as_uint(a); }
 
 // Asks for a word of the video memory that will be read later, so that it is in the L2 cache by then.
-#ifndef PFS_TOUCH
-#define PFS_TOUCH "L2"
-#endif
-FN void touch(u64 address) { asm volatile("prefetch.global." PFS_TOUCH " [%0];" :: "l"(address)); }
+FN void touch(u64 address) { asm volatile("prefetch.global.L2 [%0];" :: "l"(address)); }
 
 // Sum and largest value over a warp.
 FN u32 reduce_add(u32 x) {
