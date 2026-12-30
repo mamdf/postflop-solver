@@ -258,6 +258,8 @@ kernels! {
     OwnSaveF32 = "own_save_f32",
     RiverSaveI16 = "river_save_i16",
     RiverSaveF32 = "river_save_f32",
+    MergeI16 = "merge_i16",
+    MergeF32 = "merge_f32",
 }
 
 /// Shared memory of a block that evaluates terminal nodes (`struct Shared` in `kernels.cu`).

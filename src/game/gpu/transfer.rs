@@ -2,7 +2,7 @@
 
 use super::abi::*;
 use super::device::*;
-use super::engine::{GpuSolver, Mode, Shape};
+use super::engine::{threads_for, GpuSolver, Mode, Shape};
 use super::locks;
 use super::plan::*;
 use super::*;
@@ -269,13 +269,16 @@ impl GpuSolver {
     /// It fails as [`write_back`](Self::write_back). `game` is then not solved.
     pub fn finalize(mut self, game: &mut PostFlopGame) -> Result<(), GpuError> {
         self.check_game(game)?;
-        let Some(roots) = self.alloc_roots()? else {
-            self.write_back(game, false)?;
-            drop(self);
-            finalize(game);
-            return Ok(());
+        let copied = match self.prepare(game) {
+            Ok(Some(roots)) => self.copy_solution(game, &roots),
+            Ok(None) => {
+                self.write_back(game, false)?;
+                drop(self);
+                finalize(game);
+                return Ok(());
+            }
+            Err(error) => Err(error),
         };
-        let copied = self.copy_solution(game, &roots);
         match copied {
             Ok(()) => game.set_solved(),
             Err(_) => game.forget_iterations(),
@@ -283,21 +286,92 @@ impl GpuSolver {
         copied
     }
 
-    /// Room for the values of the river of each line, which are too many to be held during the
-    /// solve. `None` if it is not there.
-    fn alloc_roots(&self) -> Result<Option<Buffer>, GpuError> {
+    /// Gives the strategies their final form and makes room for the values of the river of each
+    /// line, which are too many to be held during the solve. `None` if there is no room.
+    fn prepare(&self, game: &PostFlopGame) -> Result<Option<Buffer>, GpuError> {
         let river = self.streets.len() - 1;
         let tables = &self.streets[river].tables;
         let lines = self.passes[PLAYER_IP as usize][river].plan.programs.len();
-        let bytes = 4 * lines * tables.boards.len() * tables.stride[PLAYER_IP as usize];
-        if bytes as u64 > self.spare_vram()? {
+        let boards = tables.boards.len();
+        let roots = 4 * lines * boards * tables.stride[PLAYER_IP as usize];
+        let hands = 2 * boards * tables.stride[0].max(tables.stride[1]);
+        if roots.max(hands) as u64 > self.spare_vram()? {
             return Ok(None);
         }
-        match self.device.alloc(bytes) {
+        let merged = self.merge_strategies(game);
+        match merged.and_then(|()| self.device.alloc(roots)) {
             Ok(roots) => Ok(Some(roots)),
             Err(GpuError::OutOfMemory { .. }) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Does on the device what [`merge`] does to the strategies that go to the game: the values must
+    /// be those of the same strategies.
+    fn merge_strategies(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        let Some(merged) = self.merged.as_ref().filter(|merged| !merged.is_empty()) else {
+            return Ok(());
+        };
+        let (kernel, element) = if self.compressed {
+            (Kernel::MergeI16, 2)
+        } else {
+            (Kernel::MergeF32, 4)
+        };
+        for (street, player) in self
+            .streets
+            .iter()
+            .flat_map(|street| [(street, 0), (street, 1)])
+        {
+            let (tables, stride) = (&street.tables, street.tables.stride[player]);
+            let nodes = street.nodes.iter().filter_map(|node| match &node.kind {
+                Kind::Action {
+                    player: p,
+                    children,
+                } if *p == player => Some((node, children.len())),
+                _ => None,
+            });
+            let nodes: Vec<_> = nodes.collect();
+            let Some((any, _)) = nodes.first() else {
+                continue;
+            };
+            // The first hand of those that play the same, for each one on each board.
+            let mut first = vec![0u16; tables.boards.len() * stride];
+            into_par_chunks(&mut first, stride).for_each(|(board, first)| {
+                first.iter_mut().zip(0..).for_each(|(x, i)| *x = i);
+                let mut place = vec![None; self.hands(player)];
+                for (&hand, i) in tables.order_of(board, player).iter().zip(0..) {
+                    place[hand as usize] = Some(i);
+                }
+                let node = game.node_arena[any.arena[board] as usize].lock();
+                for &(hand, other) in merged.repeated(&node, player) {
+                    let places = (place[hand as usize], place[other as usize]);
+                    if let (Some(hand), Some(other)) = places {
+                        first[hand as usize] = other;
+                    }
+                }
+            });
+            let first = self.device.upload_new(&first)?;
+            for (node, actions) in nodes {
+                let params = Params {
+                    strat: self.strat.ptr() + element * node.store,
+                    same_own: first.ptr(),
+                    n_nodes: actions as u32,
+                    sp: stride as u32,
+                    ..Default::default()
+                };
+                self.launch(&Launch {
+                    kernel,
+                    params: &params,
+                    blocks: tables.boards.len(),
+                    threads: threads_for(stride),
+                    shared: 0,
+                    constants: None,
+                })?;
+            }
+            // `first` is in use until then.
+            self.device.sync()?;
+        }
+        Ok(())
     }
 
     fn copy_solution(&mut self, game: &PostFlopGame, roots: &Buffer) -> Result<(), GpuError> {
@@ -331,6 +405,7 @@ impl GpuSolver {
 
     /// The values of the actions, after [`Mode::Save`].
     fn copy_values(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        let unit = self.save_unit().recip();
         if self.compressed {
             let scales = self.scales()?;
             self.copy(game, &self.regret, |row, node, values, same| {
@@ -341,11 +416,12 @@ impl GpuSolver {
                     .iter()
                     .copied()
                     .fold(0.0, f32::max);
-                node.set_cfvalue_scale(scale);
+                node.set_cfvalue_scale(scale * unit);
             })
         } else {
             self.copy(game, &self.regret, |row, node, values, same| {
                 row.write(values, node.cfvalues_mut(), same);
+                node.cfvalues_mut().iter_mut().for_each(|x| *x *= unit);
             })
         }
     }
@@ -464,7 +540,7 @@ impl GpuSolver {
     }
 
     /// Stores a value per hand, if the CPU has it for this node and player. `value` takes the
-    /// position in `order`.
+    /// position in `order`, after [`Mode::Save`].
     fn keep(
         &self,
         node: &mut PostFlopNode,
@@ -482,7 +558,7 @@ impl GpuSolver {
         }
         let mut values = vec![0.0; self.hands(player)];
         for (i, &hand) in order.iter().enumerate() {
-            values[hand as usize] = value(i);
+            values[hand as usize] = value(i) / self.save_unit();
         }
         merge(&mut values, self.same(node, player));
         match (whole, self.compressed) {

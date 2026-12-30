@@ -111,6 +111,10 @@ impl MergedSuits {
         })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.swaps.is_empty()
+    }
+
     /// Cards dealt after the root on the way to a node.
     fn dealt(&self, node: &PostFlopNode) -> [Option<Card>; 2] {
         let [turn, river] = self.root;

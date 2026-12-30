@@ -101,10 +101,14 @@ fn close(a: f32, b: f32, tolerance: f32, what: &str) {
 
 /// Largest difference between two arrays, relative to the largest value.
 fn distance(a: &[f32], b: &[f32]) -> f32 {
+    // Regrets that cancel out leave only rounding errors.
+    distance_above(1e-9, a, b)
+}
+
+fn distance_above(nothing: f32, a: &[f32], b: &[f32]) -> f32 {
     let largest = a.iter().fold(0f32, |m, x| m.max(x.abs()));
     let worst = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-    // Regrets that cancel out leave only rounding errors.
-    if largest > 1e-9 {
+    if largest > nothing {
         worst / largest
     } else {
         0.0
@@ -253,7 +257,7 @@ fn check_solved(cpu: &PostFlopGame, gpu: &PostFlopGame) {
         for (kind, found) in found.iter_mut().enumerate() {
             let (x, y) = (&values[0][kind], &values[1][kind]);
             assert_eq!(x.len(), y.len());
-            let distance = distance(x, y);
+            let distance = distance_above(1e-34, x, y);
             assert!(distance < step, "node {i}, values {kind}: {distance:e}");
             *found += x.iter().filter(|&&x| x != 0.0).count();
         }
@@ -268,7 +272,58 @@ fn check_solved(cpu: &PostFlopGame, gpu: &PostFlopGame) {
 fn check(spot: Spot) {
     for compressed in [false, true] {
         check_with(&spot, compressed, &config(), |_| {});
+        check_end(&spot, compressed);
     }
+}
+
+/// Ends a solve in both ways from strategies that no solve gives: hands that should play the same do
+/// not, and some actions are almost never taken.
+fn check_end(spot: &Spot, compressed: bool) {
+    let mut games = [0; 2].map(|_| {
+        let mut game = game(spot);
+        game.allocate_memory(compressed);
+        game
+    });
+    let mut seed = 1u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 16
+    };
+    for node in &games[0].node_arena {
+        let mut node = node.lock();
+        if node.is_terminal() || node.is_chance() {
+            continue;
+        }
+        let actions = node.num_actions();
+        let rare = random() as usize % (2 * actions);
+        let hands = if compressed {
+            node.strategy_compressed().len()
+        } else {
+            node.strategy().len()
+        } / actions;
+        if compressed {
+            node.set_strategy_scale(1.0);
+            let row = node.strategy_compressed_mut().iter_mut().enumerate();
+            row.for_each(|(i, x)| {
+                *x = if i / hands == rare {
+                    1
+                } else {
+                    random() as u16
+                }
+            });
+        } else {
+            let row = node.strategy_mut().iter_mut().enumerate();
+            let weight = |i| if i / hands == rare { 1e-17 } else { 1.0 };
+            row.for_each(|(i, x)| *x = random() as f32 * weight(i));
+        }
+    }
+    let [cpu, gpu] = &mut games;
+    let mut solver = GpuSolver::new(gpu, &config()).unwrap();
+    solver.load_state(cpu).unwrap();
+    solver.write_back(cpu, false).unwrap();
+    finalize(cpu);
+    solver.finalize(gpu).unwrap();
+    check_solved(cpu, gpu);
 }
 
 #[test]

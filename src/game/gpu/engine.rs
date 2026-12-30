@@ -60,7 +60,8 @@ pub(super) enum Mode {
     /// Values of the best response to the average strategy.
     Best,
     /// As `Average`, leaving the values of each action where the regrets were, and those of the
-    /// river roots at `roots`, by line and board.
+    /// river roots at `roots`, by line and board. All of them are multiplied by
+    /// [`GpuSolver::save_unit`].
     Save { roots: u64 },
 }
 
@@ -590,10 +591,28 @@ impl GpuSolver {
         Ok(ev)
     }
 
+    /// The kernels lose precision where the opponent's reach is below `NO_REACH`, which no iteration
+    /// notices. But the values that a solve leaves are divided by that reach when somebody looks at
+    /// a line that is almost never played, so they are computed with a larger one. 16-bit
+    /// strategies do not go that low, and their kernels need reaches of up to 1.
+    pub(super) fn save_unit(&self) -> f32 {
+        if self.compressed {
+            1.0
+        } else {
+            (1u64 << 60) as f32
+        }
+    }
+
     pub(super) fn traverse(&mut self, own: usize, mode: Mode) -> Result<(), GpuError> {
         let root = &self.root_reach[own ^ 1];
-        self.device
-            .copy(&self.vectors[0].reach, root, root.bytes())?;
+        let reach = &self.vectors[0].reach;
+        if let Mode::Save { .. } = mode {
+            let weights = self.root_weights[own ^ 1].iter();
+            let weights: Vec<_> = weights.map(|x| x * self.save_unit()).collect();
+            self.device.upload(reach, 0, &weights)?;
+        } else {
+            self.device.copy(reach, root, root.bytes())?;
+        }
         let river = self.streets.len() - 1;
         for i in 0..river {
             if i > 0 {
@@ -718,7 +737,7 @@ impl GpuSolver {
         })
     }
 
-    fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
+    pub(super) fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
         let mut profile = self.profile.lock().unwrap_or_else(|e| e.into_inner());
         let Some(profile) = profile.as_mut() else {
             return self.device.launch(launch);
@@ -872,7 +891,7 @@ fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> Shared
 }
 
 /// Threads of a block: each one handles four hands.
-fn threads_for(stride: usize) -> usize {
+pub(super) fn threads_for(stride: usize) -> usize {
     stride.div_ceil(4).max(1).div_ceil(32) * 32
 }
 

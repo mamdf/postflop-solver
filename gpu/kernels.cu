@@ -1180,6 +1180,26 @@ FN void chance_backward(const Params& p, u32 block, u32 threads, u32* mem) {
 
 // ---------------------------------------------------------------------------------------------
 
+// The strategies of hands that play the same (`MergedSuits` in `src/game/gpu/locks.rs`) differ by a
+// rounding error: gives them all that of the first one. A row of a node per block: the rows begin at
+// `strat`, `n_nodes` is the number of actions, and `same_own` has the first hand of each one.
+template <class T>
+FN void merge_hands(const Params& p, u32 block, u32 threads, u32*) {
+    const u32 na = p.n_nodes;
+    T* const row = mptr<T>(p.strat) + (u64)block * (na * p.sp);
+    const u16* const first = ptr<u16>(p.same_own) + (u64)block * p.sp;
+    PAR(t) {
+        for (u32 h = t; h < p.sp; h += threads) {
+            const u32 from = first[h];
+            if (from == h) continue;
+            for (u32 a = 0; a < na; a++)
+                row[(h / 2 * na + a) * 2 + h % 2] = row[(from / 2 * na + a) * 2 + from % 2];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 // The names are listed in `KERNELS` of `src/game/gpu/abi.rs`, in this order.
 KERNEL(chance_fwd, (chance_forward))
 KERNEL(chance_bwd, (chance_backward))
@@ -1210,6 +1230,8 @@ KERNEL(own_save_i16, (own<false, M_SAVE>))
 KERNEL(own_save_f32, (own<true, M_SAVE>))
 KERNEL(river_save_i16, (river<false, M_SAVE, true>))
 KERNEL(river_save_f32, (river<true, M_SAVE, true>))
+KERNEL(merge_i16, (merge_hands<u16>))
+KERNEL(merge_f32, (merge_hands<float>))
 
 #ifndef __CUDACC__
 typedef void (*HostKernel)(const Params&, u32, u32, u32*);
@@ -1219,7 +1241,8 @@ static const HostKernel HOST_KERNELS[] = {
     fwd_avg_i16,       fwd_avg_f32,       own_solve_i16,     own_solve_f32,   own_ev_i16,
     own_ev_f32,        own_best,          river_solve_i16,   river_solve_f32, river_general_i16,
     river_general_f32, river_ev_i16,      river_ev_f32,      river_best_i16,  river_best_f32,
-    own_save_i16,      own_save_f32,      river_save_i16,    river_save_f32,
+    own_save_i16,      own_save_f32,      river_save_i16,    river_save_f32,  merge_i16,
+    merge_f32,
 };
 extern "C" void pfs_host_block(u32 kernel, const Params* p, u32 block, u32 threads, u32* shared) {
     HOST_KERNELS[kernel](*p, block, threads, shared);
