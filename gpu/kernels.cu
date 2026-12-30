@@ -41,6 +41,16 @@ FN const float* lock_row(const Params& p, const NodeDesc& nd, u32 board) {
     return row == ~0ull ? nullptr : ptr<float>(p.lock_data) + row;
 }
 
+// Four regrets, without the scale.
+template <bool F32>
+FN f4 load_regrets(u64 base, u64 at) {
+    if (F32) return load_f4(ptr<float>(base) + at);
+    const s4 q = load_s4(ptr<u16>(base) + at);
+    f4 r;
+    for (int k = 0; k < 4; k++) r.v[k] = (float)(i16)q.v[k];
+    return r;
+}
+
 // Four stored values as floats, without the scale. Regrets are clamped at zero.
 template <bool F32, bool AVG>
 FN f4 load_weights(u64 base, u64 at) {
@@ -157,9 +167,9 @@ FN void showdown_value(const Shared& sh, const Hands& h, int k, u32 total, float
     }
 }
 
-FN float fold_value(const u32* reach, const u32* per_card, u32 c, float payoff) {
+FN float fold_value(const u32* reach, const u32* per_card, u32 total, u32 c, float payoff) {
     const u32 same = c & 0xffff, c1 = (c >> 16) & 0xff, c2 = c >> 24;
-    return payoff * to_f(per_card[PFS_CARDS] - per_card[c1] - per_card[c2] + reach[same]);
+    return payoff * to_f(total - per_card[c1] - per_card[c2] + reach[same]);
 }
 
 FN void clear_cards(const Shared& sh, u32 threads) {
@@ -174,10 +184,25 @@ FN void add_cards(const Params& p, const Shared& sh, u32 tab, u32 t, const u4& x
         shared_add(sh.cf + ((c.v[k] >> 16) & 0xff), x.v[k]);
         shared_add(sh.cf + (c.v[k] >> 24), x.v[k]);
     }
-    shared_add(sh.cf + PFS_CARDS, x.v[0] + x.v[1] + x.v[2] + x.v[3]);
 }
 
 // ---------------------------------------------------------------------------------------------
+
+// Runs `f` with the number of actions as a constant, so that its loops unroll, when it is small.
+// The generic version keeps its arrays in memory: registers limit how many blocks run at once.
+template <u32 N>
+struct Fixed {
+    static constexpr u32 value = N;
+};
+template <class F>
+FN void with_actions(u32 na, F f) {
+    if (na == 1) f(Fixed<1>());
+    else if (na == 2) f(Fixed<2>());
+    else if (na == 3) f(Fixed<3>());
+    else if (na == 4) f(Fixed<4>());
+    else f(Fixed<0>());
+}
+#define ACTIONS(N) (N ? N : PFS_MAX_ACTIONS)
 
 // A node where the opponent acts, reached with `r`. Hands the reach of each action that goes on to
 // `child(t, act, reach)` and gives the values of the others in `v`.
@@ -185,8 +210,8 @@ template <bool F32, bool AVG, bool RIVER, class Child>
 FN void opponent_node(const Params& p, const NodeDesc& nd, u32 board, const BoardDesc& bd,
                       const Shared& sh, LV<Hands>& hands, LV<f4>& r, LV<f4>& v, Child child,
                       u32 threads) {
-    const u32 so = p.so, na = nd.na;
-    const u64 weights = AVG ? p.strat : p.regret, at = nd.store + (u64)board * na * so;
+    const u32 so = p.so;
+    const u64 weights = AVG ? p.strat : p.regret, at = nd.store + (u64)board * nd.na * so;
     const float* lock = lock_row(p, nd, board);
     const ActDesc* acts = ptr<ActDesc>(p.acts) + nd.act;
     const bool has_sd = RIVER && (nd.flags & NODE_SHOWDOWN), has_fold = nd.flags & NODE_FOLD;
@@ -195,7 +220,7 @@ FN void opponent_node(const Params& p, const NodeDesc& nd, u32 board, const Boar
 
     LV<float> part, sum;
     LV<u4> pl;
-    LV<u32> psum, ptot;
+    LV<u32> psum, ptot, fsum;
     if (has_fold) clear_cards(sh, threads);
     if (has_sd || has_fold) {
         PAR(t) {
@@ -206,35 +231,44 @@ FN void opponent_node(const Params& p, const NodeDesc& nd, u32 board, const Boar
     }
 
     PAR(t) {
-        psum[t] = 0;
+        psum[t] = fsum[t] = 0;
         if (4 * t < so) {
-            f4 den = zero_f4();
-            for (u32 a = 0; a < na; a++) {
-                f4 w = load_weights<F32, AVG>(weights, at + a * so + 4 * t);
-                for (int k = 0; k < 4; k++) den.v[k] += w.v[k];
-            }
-            f4 inv;
-            for (int k = 0; k < 4; k++) inv.v[k] = den.v[k] > 0.f ? 1.f / den.v[k] : 0.f;
-            const float dflt = 1.f / (float)na;
-            const float kf = (has_sd || has_fold) ? fixed_scale(sum[t]) : 0.f;
-            for (u32 a = 0; a < na; a++) {
-                f4 q = load_weights<F32, AVG>(weights, at + a * so + 4 * t);
-                for (int k = 0; k < 4; k++) q.v[k] = den.v[k] > 0.f ? q.v[k] * inv.v[k] : dflt;
-                if (lock) {
-                    f4 l = load_f4(lock + a * so + 4 * t);
-                    for (int k = 0; k < 4; k++)
-                        if (l.v[k] >= 0.f) q.v[k] = l.v[k];
+            with_actions(nd.na, [&](auto fixed) {
+                constexpr u32 N = decltype(fixed)::value;
+                const u32 na = N ? N : nd.na;
+                f4 w[ACTIONS(N)], den = zero_f4(), each, rest;
+                UNROLL(N)
+                for (u32 a = 0; a < na; a++) {
+                    w[a] = load_weights<F32, AVG>(weights, at + a * so + 4 * t);
+                    for (int k = 0; k < 4; k++) den.v[k] += w[a].v[k];
                 }
-                for (int k = 0; k < 4; k++) q.v[k] *= r[t].v[k];
-                const ActDesc ac = acts[a];
-                if (ac.kind == ACT_CHILD) {
-                    child(t, ac, q);
-                } else {
+                // reach of an action = weight * each + rest
+                for (int k = 0; k < 4; k++) {
+                    const bool any = den.v[k] > 0.f;
+                    each.v[k] = any ? r[t].v[k] * (1.f / den.v[k]) : 0.f;
+                    rest.v[k] = any ? 0.f : r[t].v[k] * (1.f / (float)na);
+                }
+                const float kf = (has_sd || has_fold) ? fixed_scale(sum[t]) : 0.f;
+                UNROLL(N)
+                for (u32 a = 0; a < na; a++) {
+                    f4 q;
+                    for (int k = 0; k < 4; k++) q.v[k] = fma_(w[a].v[k], each.v[k], rest.v[k]);
+                    if (lock) {
+                        f4 l = load_f4(lock + a * so + 4 * t);
+                        for (int k = 0; k < 4; k++)
+                            if (l.v[k] >= 0.f) q.v[k] = l.v[k] * r[t].v[k];
+                    }
+                    const ActDesc ac = acts[a];
+                    if (ac.kind == ACT_CHILD) {
+                        child(t, ac, q);
+                        continue;
+                    }
                     u4 x;
                     for (int k = 0; k < 4; k++) x.v[k] = to_fixed(q.v[k], kf);
                     if (ac.kind == ACT_FOLD) {
                         store_u4(fx + 4 * t, x);
                         add_cards(p, sh, bd.tab, t, x);
+                        fsum[t] = x.v[0] + x.v[1] + x.v[2] + x.v[3];
                     } else {
                         store_u4(sh.x + 4 * t, x);
                         u32 run = 0;
@@ -242,23 +276,25 @@ FN void opponent_node(const Params& p, const NodeDesc& nd, u32 board, const Boar
                         psum[t] = run;
                     }
                 }
-            }
+            });
         }
     }
     if (!has_sd && !has_fold) return;
+    if (has_fold) block_add(fsum, sh.cf + PFS_CARDS, threads);
     SYNC;
     if (has_sd) showdown_scan(p, sh, hands, pl, psum, ptot, threads);
 
     const u32 n = bd.n[p.player];
     PAR(t) {
         if (4 * t < p.sp) {
-            const float kf = fixed_scale(sum[t]), ik = kf > 0.f ? 1.f / kf : 0.f;
+            const float ik = sum[t] * (1.f / 2147483648.f);
             const Hands& h = hands[t];
+            const u32 ftot = has_fold ? sh.cf[PFS_CARDS] : 0;
             for (int k = 0; k < 4; k++) {
                 float sd = 0.f, fd = 0.f;
                 if (4 * t + k < n) {
                     if (has_sd) showdown_value(sh, h, k, ptot[t], ik, nd, false, sd, fd);
-                    if (has_fold) fd = fold_value(fx, sh.cf, h.cards.v[k], nd.af * ik);
+                    if (has_fold) fd = fold_value(fx, sh.cf, ftot, h.cards.v[k], nd.af * ik);
                 }
                 v[t].v[k] = sd + fd;
             }
@@ -298,20 +334,22 @@ FN void own_terminals(const Params& p, const NodeDesc& nd, const BoardDesc& bd, 
             if (!has_sd) add_cards(p, sh, bd.tab, t, x);
         }
     }
+    if (!has_sd) block_add(psum, sh.cf + PFS_CARDS, threads);
     SYNC;
     if (has_sd) showdown_scan(p, sh, hands, pl, psum, ptot, threads);
     const u32 n = bd.n[p.player];
     PAR(t) {
         if (4 * t < p.sp) {
-            const float kf = fixed_scale(sum[t]), ik = kf > 0.f ? 1.f / kf : 0.f;
+            const float ik = sum[t] * (1.f / 2147483648.f);
             const Hands& h = hands[t];
+            const u32 ftot = has_sd ? 0 : sh.cf[PFS_CARDS];
             for (int k = 0; k < 4; k++) {
                 float sd = 0.f, fd = 0.f;
                 if (4 * t + k < n) {
                     if (has_sd)
                         showdown_value(sh, h, k, ptot[t], ik, nd, has_fold, sd, fd);
                     else
-                        fd = fold_value(sh.x, sh.cf, h.cards.v[k], nd.af * ik);
+                        fd = fold_value(sh.x, sh.cf, ftot, h.cards.v[k], nd.af * ik);
                 }
                 sdv[t].v[k] = sd;
                 fdv[t].v[k] = fd;
@@ -321,111 +359,132 @@ FN void own_terminals(const Params& p, const NodeDesc& nd, const BoardDesc& bd, 
     SYNC;
 }
 
-// A node where the traverser acts: its values from those of its actions, `value(t, act)`, and the
-// update of its regrets and strategy. The stored rows are read again in each pass instead of being
-// kept in registers, which limit how many blocks run at the same time.
-template <bool F32, int MODE, class Value>
-FN void own_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV<f4>& v,
-                 u32 threads) {
-    const u32 na = nd.na, sp = p.sp;
-    const u64 at = nd.store + (u64)board * na * sp;
-    const u32 chunks = (sp + PFS_CHUNK - 1) / PFS_CHUNK;
-    const u64 scale_at = nd.scale + (u64)board * chunks;
+// Values of a node whose actions the traverser picks best, but for the locked hands.
+template <class Value>
+FN void best_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV<f4>& v,
+                  u32 threads) {
     const float* lock = lock_row(p, nd, board);
     const ActDesc* acts = ptr<ActDesc>(p.acts) + nd.act;
-    const float dflt = 1.f / (float)na;
-
-    if (MODE == M_BEST || na == 1) {
-        PAR(t) {
-            if (4 * t < sp) {
-                f4 best = value(t, acts[0]);
-                if (lock && MODE == M_BEST) {
-                    f4 l = load_f4(lock + 4 * t);
-                    for (int k = 0; k < 4; k++)
-                        if (l.v[k] >= 0.f) best.v[k] *= l.v[k];
-                }
-                for (u32 a = 1; a < na; a++) {
-                    f4 c = value(t, acts[a]), l;
-                    if (lock) l = load_f4(lock + a * sp + 4 * t);
-                    for (int k = 0; k < 4; k++)
-                        best.v[k] = lock && l.v[k] >= 0.f ? best.v[k] + c.v[k] * l.v[k]
-                                                          : fmaxf_(best.v[k], c.v[k]);
-                }
-                v[t] = best;
+    PAR(t) {
+        if (4 * t < p.sp) {
+            f4 best = value(t, acts[0]);
+            if (lock) {
+                f4 l = load_f4(lock + 4 * t);
+                for (int k = 0; k < 4; k++)
+                    if (l.v[k] >= 0.f) best.v[k] *= l.v[k];
             }
+            for (u32 a = 1; a < nd.na; a++) {
+                f4 c = value(t, acts[a]), l;
+                if (lock) l = load_f4(lock + a * p.sp + 4 * t);
+                for (int k = 0; k < 4; k++)
+                    best.v[k] = lock && l.v[k] >= 0.f ? best.v[k] + c.v[k] * l.v[k]
+                                                      : fmaxf_(best.v[k], c.v[k]);
+            }
+            v[t] = best;
         }
-        return;
     }
+}
 
-    LV<f4> den;
+// Stores a pair of 16-bit integers: the low bits of floats that hold them in the mantissa.
+FN s4 low_halves(const f4& a) {
+    s4 r;
+    for (int k = 0; k < 4; k++) r.v[k] = (u16)bits(a.v[k]);
+    return r;
+}
+
+// A node where the traverser acts: its values from those of its actions, `value(t, act)`, and the
+// update of its regrets and strategy.
+template <bool F32, int MODE, u32 N, class Value>
+FN void own_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV<f4>& v,
+                 u32 threads) {
+    const u32 na = N ? N : nd.na, sp = p.sp;
+    const u64 at = nd.store + (u64)board * na * sp;
+    const u64 scale_at = nd.scale + (u64)board * ((sp + PFS_CHUNK - 1) / PFS_CHUNK);
+    const float* lock = lock_row(p, nd, board);
+    const ActDesc* acts = ptr<ActDesc>(p.acts) + nd.act;
+    const u64 weights = MODE == M_SOLVE ? p.regret : p.strat;
+    // Strategies must be explicit when some are locked. Also while the discount erases the positive
+    // regrets: a pure strategy must then leave a regret of exactly 0, or the sign of a rounding
+    // error would choose the next strategy.
+    const bool exact = lock || p.alpha == 0.f;
+
+    struct Row { f4 a[ACTIONS(N)]; };
+    LV<Row> next_r, next_s;  // regrets, and strategy sums (at first the weights)
     LV<float> rmax, smax;
-    // Current strategy of action `a`, from the stored weights and their sum.
-    auto strategy = [&](u32 t, u32 a, const f4& weights) {
-        f4 q;
-        for (int k = 0; k < 4; k++) {
-            const float x = weights.v[k], d = den[t].v[k];
-            q.v[k] = d > 0.f ? x * (1.f / d) : dflt;
-            // A pure strategy must be exactly 1: its regret is then exactly 0, and the discount of
-            // the first iterations makes the sign of a rounding error choose the next strategy.
-            if (x == d && x > 0.f) q.v[k] = 1.f;
-        }
-        if (lock) {
-            f4 l = load_f4(lock + a * sp + 4 * t);
-            for (int k = 0; k < 4; k++)
-                if (l.v[k] >= 0.f) q.v[k] = l.v[k];
-        }
-        return q;
-    };
-    auto weights = [&](u32 t, u32 a) {
-        return MODE == M_SOLVE ? load_weights<F32, false>(p.regret, at + a * sp + 4 * t)
-                               : load_weights<F32, true>(p.strat, at + a * sp + 4 * t);
-    };
-    // Next strategy sum and regret of action `a`, before quantisation.
-    auto next = [&](u32 t, u32 a, f4& s, f4& r) {
-        const u32 c = t / 32;
-        const float ds = p.gamma * ptr<float>(p.sscale)[scale_at + c] * (1.f / 65535.f);
-        const float dr = ptr<float>(p.rscale)[scale_at + c] * (1.f / 32767.f);
-        const float da = p.alpha * dr, db = p.beta * dr;
-        s4 raw = load_s4(ptr<u16>(p.regret) + at + a * sp + 4 * t);
-        s4 olds = load_s4(ptr<u16>(p.strat) + at + a * sp + 4 * t);
-        f4 w;
-        for (int k = 0; k < 4; k++) {
-            i16 x = (i16)raw.v[k];
-            w.v[k] = (float)(x > 0 ? x : 0);
-        }
-        s = strategy(t, a, w);
-        r = value(t, acts[a]);
-        for (int k = 0; k < 4; k++) {
-            const float x = (float)(i16)raw.v[k];
-            s.v[k] += (float)olds.v[k] * ds;
-            r.v[k] = r.v[k] + x * (x >= 0.f ? da : db) - v[t].v[k];
-        }
-        if (lock) {
-            f4 l = load_f4(lock + a * sp + 4 * t);
-            for (int k = 0; k < 4; k++)
-                if (l.v[k] >= 0.f) s.v[k] = r.v[k] = 0.f;
-        }
-    };
-
     PAR(t) {
         rmax[t] = smax[t] = 0.f;
         if (4 * t < sp) {
-            den[t] = zero_f4();
-            for (u32 a = 0; a < na; a++) {
-                f4 w = weights(t, a);
-                for (int k = 0; k < 4; k++) den[t].v[k] += w.v[k];
+            const u32 c = t / 32;
+            float da = p.alpha, db = p.beta, ds = p.gamma;
+            if (!F32 && MODE == M_SOLVE) {
+                const float unit = ptr<float>(p.rscale)[scale_at + c] * (1.f / 32767.f);
+                da *= unit;
+                db *= unit;
+                ds *= ptr<float>(p.sscale)[scale_at + c] * (1.f / 65535.f);
             }
-            f4 sum = zero_f4();
+            f4 den = zero_f4(), wc = zero_f4(), all = zero_f4(), inv, rest;
+            UNROLL(N)
             for (u32 a = 0; a < na; a++) {
-                f4 q = strategy(t, a, weights(t, a)), c = value(t, acts[a]);
-                for (int k = 0; k < 4; k++) sum.v[k] += q.v[k] * c.v[k];
+                const f4 x = MODE == M_SOLVE ? load_regrets<F32>(weights, at + a * sp + 4 * t)
+                                             : load_weights<F32, true>(weights, at + a * sp + 4 * t);
+                const f4 y = value(t, acts[a]);
+                for (int k = 0; k < 4; k++) {
+                    const float w = fmaxf_(x.v[k], 0.f);
+                    den.v[k] += w;
+                    wc.v[k] = fma_(w, y.v[k], wc.v[k]);
+                    all.v[k] += y.v[k];
+                    next_s[t].a[a].v[k] = w;
+                    next_r[t].a[a].v[k] = fma_(w, da - db, fma_(x.v[k], db, y.v[k]));
+                }
             }
-            v[t] = sum;
-            if (MODE == M_SOLVE && !F32) {
-                float rm = 0.f, sm = 0.f;
+            // strategy = weight * inv + rest
+            for (int k = 0; k < 4; k++) {
+                const bool any = den.v[k] > 0.f;
+                inv.v[k] = any ? 1.f / den.v[k] : 0.f;
+                rest.v[k] = any ? 0.f : 1.f / (float)na;
+                v[t].v[k] = fma_(wc.v[k], inv.v[k], all.v[k] * rest.v[k]);
+            }
+            if (exact) {
+                v[t] = zero_f4();
+                UNROLL(N)
                 for (u32 a = 0; a < na; a++) {
+                    const f4 y = value(t, acts[a]);
+                    f4 l;
+                    if (lock) l = load_f4(lock + a * sp + 4 * t);
+                    for (int k = 0; k < 4; k++) {
+                        const float w = next_s[t].a[a].v[k];
+                        float q = w == den.v[k] && w > 0.f ? 1.f
+                                                           : fma_(w, inv.v[k], rest.v[k]);
+                        if (lock && l.v[k] >= 0.f) q = l.v[k];
+                        next_s[t].a[a].v[k] = q;
+                        v[t].v[k] = fma_(q, y.v[k], v[t].v[k]);
+                    }
+                }
+                for (int k = 0; k < 4; k++) { inv.v[k] = 1.f; rest.v[k] = 0.f; }
+            }
+            if (MODE == M_SOLVE) {
+                float rm = 0.f, sm = 0.f;
+                UNROLL(N)
+                for (u32 a = 0; a < na; a++) {
+                    const f4 o = load_weights<F32, true>(p.strat, at + a * sp + 4 * t);
                     f4 s, r;
-                    next(t, a, s, r);
+                    for (int k = 0; k < 4; k++) {
+                        s.v[k] = fma_(o.v[k], ds,
+                                      fma_(next_s[t].a[a].v[k], inv.v[k], rest.v[k]));
+                        r.v[k] = next_r[t].a[a].v[k] - v[t].v[k];
+                    }
+                    if (lock && !F32) {
+                        const f4 l = load_f4(lock + a * sp + 4 * t);
+                        for (int k = 0; k < 4; k++)
+                            if (l.v[k] >= 0.f) s.v[k] = r.v[k] = 0.f;
+                    }
+                    if (F32) {
+                        store_f4(mptr<float>(p.regret) + at + a * sp + 4 * t, r);
+                        store_f4(mptr<float>(p.strat) + at + a * sp + 4 * t, s);
+                        continue;
+                    }
+                    next_s[t].a[a] = s;
+                    next_r[t].a[a] = r;
                     for (int k = 0; k < 4; k++) {
                         sm = fmaxf_(sm, s.v[k]);
                         rm = fmaxf_(rm, fabsf_(r.v[k]));
@@ -436,27 +495,7 @@ FN void own_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV
             }
         }
     }
-    if (MODE != M_SOLVE) return;
-
-    if (F32) {
-        PAR(t) {
-            if (4 * t < sp) {
-                float* rp = mptr<float>(p.regret) + at + 4 * t;
-                float* sp_ = mptr<float>(p.strat) + at + 4 * t;
-                for (u32 a = 0; a < na; a++) {
-                    f4 q = strategy(t, a, weights(t, a)), c = value(t, acts[a]);
-                    f4 r = load_f4(rp + a * sp), s = load_f4(sp_ + a * sp);
-                    for (int k = 0; k < 4; k++) {
-                        s.v[k] = s.v[k] * p.gamma + q.v[k];
-                        r.v[k] = r.v[k] * (r.v[k] >= 0.f ? p.alpha : p.beta) + c.v[k] - v[t].v[k];
-                    }
-                    store_f4(rp + a * sp, r);
-                    store_f4(sp_ + a * sp, s);
-                }
-            }
-        }
-        return;
-    }
+    if (F32 || MODE != M_SOLVE) return;
 
     warp_max(rmax, threads);
     warp_max(smax, threads);
@@ -464,28 +503,36 @@ FN void own_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV
         if (4 * t < sp) {
             const float er = rmax[t] > 0.f ? 32767.f / rmax[t] : 0.f;
             const float es = smax[t] > 0.f ? 65535.f / smax[t] : 0.f;
+            if (t % 32 == 0) {
+                mptr<float>(p.rscale)[scale_at + t / 32] = rmax[t];
+                mptr<float>(p.sscale)[scale_at + t / 32] = smax[t];
+            }
+            UNROLL(N)
             for (u32 a = 0; a < na; a++) {
-                f4 s, r;
-                next(t, a, s, r);
-                s4 qr, qs;
+                // Adding 1.5 * 2^23 (2^23) rounds to an integer and leaves it in the low bits.
+                f4 r = next_r[t].a[a], s = next_s[t].a[a];
                 for (int k = 0; k < 4; k++) {
-                    int x = round_i(r.v[k] * er), y = trunc_i(s.v[k] * es + 0.49999997f);
-                    qr.v[k] = (u16)(i16)(x > 32767 ? 32767 : x < -32767 ? -32767 : x);
-                    qs.v[k] = (u16)(y > 65535 ? 65535 : y);
+                    r.v[k] = fma_(r.v[k], er, 12582912.f);
+                    s.v[k] = fma_(s.v[k], es, 8388608.f);
                 }
-                store_s4(mptr<u16>(p.regret) + at + a * sp + 4 * t, qr);
-                store_s4(mptr<u16>(p.strat) + at + a * sp + 4 * t, qs);
+                store_s4(mptr<u16>(p.regret) + at + a * sp + 4 * t, low_halves(r));
+                store_s4(mptr<u16>(p.strat) + at + a * sp + 4 * t, low_halves(s));
             }
         }
     }
-    // `next` reads the scales: the lanes of the warp must have finished with them.
-    WARP_SYNC;
-    PAR(t) {
-        if (4 * t < sp && t % 32 == 0) {
-            mptr<float>(p.rscale)[scale_at + t / 32] = rmax[t];
-            mptr<float>(p.sscale)[scale_at + t / 32] = smax[t];
-        }
+}
+
+template <bool F32, int MODE, class Value>
+FN void traverser_node(const Params& p, const NodeDesc& nd, u32 board, Value value, LV<f4>& v,
+                       u32 threads) {
+    if (MODE == M_BEST || nd.na == 1) {
+        best_node(p, nd, board, value, v, threads);
+        return;
     }
+    if (nd.na == 2) own_node<F32, MODE, 2>(p, nd, board, value, v, threads);
+    else if (nd.na == 3) own_node<F32, MODE, 3>(p, nd, board, value, v, threads);
+    else if (nd.na == 4) own_node<F32, MODE, 4>(p, nd, board, value, v, threads);
+    else own_node<F32, MODE, 0>(p, nd, board, value, v, threads);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -541,7 +588,7 @@ FN void own(const Params& p, u32 block, u32 threads, u32* mem) {
         }
         return x;
     };
-    own_node<F32, MODE>(p, nd, b, value, v, threads);
+    traverser_node<F32, MODE>(p, nd, b, value, v, threads);
     float* out = mptr<float>(p.cfv) + ((u64)nd.cfv * p.n_boards + b) * sp;
     PAR(t) {
         if (4 * t < sp) store_f4(out + 4 * t, v[t]);
@@ -614,7 +661,7 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
                                : ac.kind == ACT_FOLD ? fdv[t]
                                                      : sdv[t];
                     };
-                    own_node<F32, MODE>(p, nd, board, value, v, threads);
+                    traverser_node<F32, MODE>(p, nd, board, value, v, threads);
                 } else {
                     auto child = [&](u32 t, const ActDesc& ac, const f4& q) {
                         reach[t].a[ac.a] = q;

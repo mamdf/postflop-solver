@@ -12,7 +12,8 @@
 #define METHOD FN
 #define PAR(t) for (u32 t = threadIdx.x, pfs_once = 1; pfs_once; pfs_once = 0)
 #define SYNC __syncthreads()
-#define WARP_SYNC __syncwarp()
+// Unrolls a loop over the `N` actions of a node, unless the number is not known (0).
+#define UNROLL(N) _Pragma("unroll (N ? N : 1)")
 extern __shared__ u32 pfs_shared[];
 #define KERNEL(name, body) \
     extern "C" __global__ void name(Params p) { body(p, blockIdx.x, blockDim.x, pfs_shared); }
@@ -62,27 +63,26 @@ FN void store_s4(u16* p, const s4& a) {
 
 FN float fmaxf_(float a, float b) { return fmaxf(a, b); }
 FN float fabsf_(float a) { return fabsf(a); }
-FN int round_i(float a) { return __float2int_rn(a); }
-FN int trunc_i(float a) { return __float2int_rz(a); }
 FN u32 trunc_u(float a) { return __float2uint_rz(a); }
 FN float to_f(u32 a) { return __uint2float_rn(a); }
 FN void shared_add(u32* p, u32 v) { atomicAdd(p, v); }
 
+FN float fma_(float a, float b, float c) { return __fmaf_rn(a, b, c); }
+FN u32 bits(float a) { return __float_as_uint(a); }
+
 // Sum over the block. `tmp` holds one word per warp and must be free from the previous `SYNC` to
-// the next one.
+// the next one. Blocks have at most 32 warps, so a second reduction runs with a warp per lane.
 FN void block_sum(LV<float>& x, LV<float>& out, float* tmp, u32 threads) {
+    const u32 lane = threadIdx.x & 31, nw = threads >> 5;
     float s = x.v;
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    u32 w = threadIdx.x >> 5, nw = threads >> 5;
-    if ((threadIdx.x & 31) == 0) tmp[w] = s;
-    __syncthreads();
-    if (nw == 1) {
-        out.v = s;
-    } else {
-        float r = 0.f;
-        for (u32 i = 0; i < nw; i++) r += tmp[i];
-        out.v = r;
+    if (nw > 1) {
+        if (lane == 0) tmp[threadIdx.x >> 5] = s;
+        __syncthreads();
+        s = lane < nw ? tmp[lane] : 0.f;
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     }
+    out.v = s;
 }
 
 // Exclusive scans of `x` and `y` over the block's threads, exact modulo 2^32, and their totals.
@@ -97,17 +97,27 @@ FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32* xtmp, LV<u3
     }
     if (lane == 31) { xtmp[w] = a; ytmp[w] = b; }
     __syncthreads();
-    u32 before = 0, all = 0, ybefore = 0, yall = 0;
-    for (u32 i = 0; i < nw; i++) {
-        const u32 c = xtmp[i], d = ytmp[i];
-        if (i < w) { before += c; ybefore += d; }
-        all += c;
-        yall += d;
+    u32 c = 0, d = 0;
+    if (lane < nw) { c = xtmp[lane]; d = ytmp[lane]; }
+    for (u32 o = 1; o < 32; o <<= 1) {
+        const u32 e = __shfl_up_sync(0xffffffffu, c, o), f = __shfl_up_sync(0xffffffffu, d, o);
+        if (lane >= o) { c += e; d += f; }
     }
-    xout.v = before + a - x.v;
-    xtotal.v = all;
-    yout.v = ybefore + b - y.v;
-    ytotal.v = yall;
+    // `c` and `d` are inclusive sums over the warps; the last lane has the totals.
+    xtotal.v = __shfl_sync(0xffffffffu, c, 31);
+    ytotal.v = __shfl_sync(0xffffffffu, d, 31);
+    c = __shfl_sync(0xffffffffu, c, w - 1);
+    d = __shfl_sync(0xffffffffu, d, w - 1);
+    if (w == 0) c = d = 0;
+    xout.v = c + a - x.v;
+    yout.v = d + b - y.v;
+}
+
+// Adds each thread's `x` to a shared word, with one access per warp.
+FN void block_add(LV<u32>& x, u32* out, u32) {
+    u32 s = x.v;
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) atomicAdd(out, s);
 }
 
 // Largest value of each warp.
@@ -126,7 +136,7 @@ FN void warp_max(LV<float>& x, u32) {
 #define METHOD inline
 #define PAR(t) for (u32 t = 0; t < threads; t++)
 #define SYNC ((void)0)
-#define WARP_SYNC ((void)0)
+#define UNROLL(N)
 #define KERNEL(name, body) \
     static void name(const Params& p, u32 block, u32 threads, u32* mem) { body(p, block, threads, mem); }
 #define PFS_HOST_THREADS 1024
@@ -157,11 +167,16 @@ FN void store_s4(u16* p, const s4& a) { memcpy(p, &a, sizeof a); }
 
 FN float fmaxf_(float a, float b) { return a > b ? a : b; }
 FN float fabsf_(float a) { return fabsf(a); }
-FN int round_i(float a) { return (int)lrintf(a); }
-FN int trunc_i(float a) { return (int)a; }
 FN u32 trunc_u(float a) { return (u32)a; }
 FN float to_f(u32 a) { return (float)a; }
 FN void shared_add(u32* p, u32 v) { *p += v; }
+
+FN float fma_(float a, float b, float c) { return a * b + c; }
+FN u32 bits(float a) { u32 r; memcpy(&r, &a, sizeof r); return r; }
+
+FN void block_add(LV<u32>& x, u32* out, u32 threads) {
+    for (u32 t = 0; t < threads; t++) *out += x.v[t];
+}
 
 FN void block_sum(LV<float>& x, LV<float>& out, float*, u32 threads) {
     // The order of the GPU version: lanes pairwise, then warps.

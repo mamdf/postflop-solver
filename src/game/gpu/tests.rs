@@ -362,14 +362,16 @@ fn converges_like_the_cpu() {
         let (mut cpu, mut gpu) = (game(&spot), game(&spot));
         cpu.allocate_memory(compressed);
         gpu.allocate_memory(compressed);
-        let a = solve_with_result(&mut cpu, 100, 0.0, false);
-        let b = solve_with_result_gpu(&mut gpu, 100, 0.0, false, &host()).unwrap();
+        let a = solve_with_result(&mut cpu, 60, 0.0, false);
+        let b = solve_with_result_gpu(&mut gpu, 60, 0.0, false, &host()).unwrap();
         assert_eq!(a.num_iterations, b.num_iterations);
-        // 16-bit runs drift apart from rounding, to either side.
-        let target = cpu.exploitability_target_scale() * 5e-3;
-        assert!(
-            a.exploitability < target && b.exploitability < target,
-            "{a:?} {b:?}"
+        // Runs drift apart from rounding, to either side. Before iteration 64, which starts the
+        // average over, they stay close.
+        close(
+            a.exploitability,
+            b.exploitability,
+            0.2 * a.exploitability,
+            "exploitability",
         );
         // The GPU stored a strategy that is as good as it said.
         close(
