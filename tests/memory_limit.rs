@@ -100,9 +100,19 @@ fn games() {
         "{error}"
     );
 
+    // What it will store is known before the tree is built.
     set_memory_limit(None);
+    let mut expected = None;
+    let (cards, tree) = config("50%");
+    let refused = PostFlopGame::with_config_checked(cards, tree, true, |counts| {
+        expected = Some(counts);
+        Err("too large".into())
+    });
+    assert_eq!(refused.err().unwrap(), "too large");
+
     let mut game = build().unwrap();
     let counts = game.storage_counts();
+    assert_eq!(expected, Some(counts));
     let elements = 2 * counts.num_storage + counts.num_storage_ip + counts.num_storage_chance;
 
     allow(4 * elements - 1);

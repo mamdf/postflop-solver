@@ -1087,12 +1087,12 @@ impl ActionTreeNode {
     }
 
     #[inline]
-    fn is_terminal(&self) -> bool {
+    pub(crate) fn is_terminal(&self) -> bool {
         self.player & PLAYER_TERMINAL_FLAG != 0
     }
 
     #[inline]
-    fn is_chance(&self) -> bool {
+    pub(crate) fn is_chance(&self) -> bool {
         self.player & PLAYER_CHANCE_FLAG != 0
     }
 }
