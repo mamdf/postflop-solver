@@ -59,3 +59,7 @@ harness = false
 # AND fast. This only affects `cargo test`; the release binary is unchanged.
 [profile.test]
 opt-level = 3
+
+[[example]]
+name = "gpu_parity"
+required-features = ["gpu"]
