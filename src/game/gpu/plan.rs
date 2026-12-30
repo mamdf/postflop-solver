@@ -157,7 +157,8 @@ impl Tree {
             street.nodes[id].store = self.num_elements;
             street.nodes[id].scale = self.num_scales;
             street.nodes[id].locked = locked;
-            self.num_elements += (boards * na * stride) as u64;
+            // Kernels load 16 bytes at once.
+            self.num_elements += ((boards * na * stride) as u64).next_multiple_of(8);
             self.num_scales += (boards * chunks(stride)) as u64;
 
             let mut children = Vec::with_capacity(na);
@@ -581,8 +582,10 @@ impl RiverBuilder<'_> {
         let node = &self.street.nodes[id];
         let mut desc = NodeDesc::default();
         let mut op = RiverOp {
-            store: node.store,
-            scale: node.scale as u32,
+            // positions, which become addresses when the program is uploaded
+            regret: node.store,
+            strat: node.store,
+            scale: node.scale,
             lock: -1,
             na: children.len() as u8,
             cfv: NO_SLOT,

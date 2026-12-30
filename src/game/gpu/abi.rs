@@ -4,10 +4,9 @@
 pub(super) const NONE: u32 = u32::MAX;
 /// Hands covered by one quantisation scale.
 pub(super) const CHUNK: usize = 128;
-/// Dummy card of the padding hands.
+/// Rows of the per-card arrays after the 52 cards: the dummy card, and all the cards together.
 pub(super) const DUMMY_CARD: usize = 52;
-/// Entries of the per-card offset table: cards 0..=51, the dummy card and the end.
-pub(super) const CARD_STARTS: usize = DUMMY_CARD + 2;
+pub(super) const ALL_CARDS: usize = 53;
 /// Largest number of actions of a node.
 pub(super) const MAX_ACTIONS: usize = 16;
 /// Largest number of vectors that a river program holds at once.
@@ -69,9 +68,11 @@ pub(super) struct ActDesc {
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub(super) struct RiverOp {
-    pub store: u64,
-    pub scale: u32,
+    pub regret: u64,
+    pub strat: u64,
+    pub scale: u64,
     pub lock: i32,
+    pub step: u32,
     pub af: f32,
     pub aw: f32,
     pub al: f32,
@@ -123,6 +124,7 @@ pub(super) struct Params {
     pub boards: u64,
     pub cards_own: u64,
     pub cards_opp: u64,
+    pub same_own: u64,
     pub lohi_own: u64,
     pub pos_own: u64,
     pub list_opp: u64,
@@ -145,6 +147,9 @@ pub(super) struct Params {
     pub up_sp: u32,
     pub n_cards: u32,
     pub player: u32,
+    pub sh_s: u32,
+    pub sh_slots: u32,
+    pub sh_slot: u32,
     pub alpha: f32,
     pub beta: f32,
     pub keep: f32,
@@ -186,9 +191,38 @@ kernels! {
     RiverBestF32 = "river_best_f32",
 }
 
-/// Shared memory of a block that evaluates terminal nodes, in bytes (`struct Shared` in
-/// `kernels.cu`). `slots`: the total length of the vectors of the river.
-pub(super) fn shared_bytes(opponent_stride: usize, largest: usize, slots: usize) -> usize {
-    let fixed = 2 * 32 + 3 * CARD_STARTS + 2;
-    4 * (fixed + largest + 4 + 2 * opponent_stride + 4 + slots)
+/// Shared memory of a block that evaluates terminal nodes, in words (`struct Shared` in
+/// `kernels.cu`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SharedLayout {
+    pub s: usize,
+    pub slots: usize,
+    pub slot: usize,
+    pub bytes: usize,
+}
+
+impl SharedLayout {
+    /// `largest`: the longest vector that goes through `Shared::x`. `slots` river vectors of length
+    /// `slot`.
+    pub fn new(opponent_stride: usize, largest: usize, slots: usize, slot: usize) -> Self {
+        let x = 32 + 4 * (ALL_CARDS + 1);
+        let s = x + largest + 4;
+        let first = s + 2 * opponent_stride + 4;
+        Self {
+            s,
+            slots: first,
+            slot,
+            bytes: 4 * (first + slots * slot),
+        }
+    }
+}
+
+impl Params {
+    /// Sets the layout of the shared memory. Gives its size in bytes.
+    pub fn use_shared(&mut self, layout: SharedLayout) -> usize {
+        self.sh_s = layout.s as u32;
+        self.sh_slots = layout.slots as u32;
+        self.sh_slot = layout.slot as u32;
+        layout.bytes
+    }
 }

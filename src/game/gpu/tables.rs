@@ -2,8 +2,10 @@
 //!
 //! On the device a hand vector only holds the hands that the board does not block. On the river
 //! they are sorted by strength, so the weaker hands of a hand are a prefix; on the other streets
-//! they keep the order of `private_cards`. Vectors are padded to a stride multiple of 4, and a
-//! padding hand holds the dummy card.
+//! they keep the order of `private_cards`. Vectors are padded to a stride multiple of 4. The rows
+//! of the padding hands lead to entries that cancel out, so that the kernels need no check.
+//!
+//! Positions are byte offsets in arrays of 32-bit words.
 
 use super::abi::*;
 use crate::card::*;
@@ -31,10 +33,11 @@ pub(super) struct StreetBoards {
     pub num_cards: usize,
 
     pub cards: [Vec<u32>; 2],
+    pub same: [Vec<u16>; 2],
     pub lohi: [Vec<u32>; 2],
     pub pos: [Vec<u32>; 2],
     pub list: [Vec<u16>; 2],
-    pub start: [Vec<u16>; 2],
+    pub start: [Vec<u32>; 2],
     pub gather: [Vec<u16>; 2],
     pub back: [Vec<u16>; 2],
     pub back_board: Vec<u32>,
@@ -46,7 +49,7 @@ impl StreetBoards {
         n += (self.back_board.len() + self.first_child.len()) * 4;
         for p in 0..2 {
             n += 4 * (self.cards[p].len() + self.lohi[p].len() + self.pos[p].len());
-            n += 2 * (self.list[p].len() + self.start[p].len());
+            n += 2 * (self.same[p].len() + self.list[p].len()) + 4 * self.start[p].len();
             n += 2 * (self.gather[p].len() + self.back[p].len());
         }
         n as u64
@@ -76,6 +79,11 @@ fn fill_rows<T: Copy + Default + Send>(
         .enumerate()
         .for_each(|(i, row)| f(i, row));
     out
+}
+
+/// Two byte offsets in one word.
+fn pair(low: usize, high: usize) -> u32 {
+    low as u32 | (high as u32) << 16
 }
 
 fn positions(order: &[u16], num_hands: usize) -> Vec<u16> {
@@ -187,17 +195,21 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
         let (sp, so) = (s.stride[own], s.stride[opp]);
         let order = &s.order;
 
-        // u32 per hand: same hand of the opponent | c1 << 16 | c2 << 24
         s.cards[own] = fill_rows(s.num_tabs, sp, |tab, row| {
-            let pos = positions(&order[tab][opp], hands[opp].len());
-            row.fill(so as u32 | (DUMMY_CARD as u32) << 16 | (DUMMY_CARD as u32) << 24);
+            row.fill(pair(8 * ALL_CARDS, 8 * DUMMY_CARD));
             for (cell, &h) in row.iter_mut().zip(&order[tab][own]) {
                 let (c1, c2) = hands[own][h as usize];
-                let same = match game.same_hand_index[own][h as usize] {
-                    u16::MAX => so as u16,
-                    i => pos[i as usize],
-                };
-                *cell = same as u32 | (c1 as u32) << 16 | (c2 as u32) << 24;
+                *cell = pair(8 * c1 as usize, 8 * c2 as usize);
+            }
+        });
+        s.same[own] = fill_rows(s.num_tabs, sp, |tab, row| {
+            let pos = positions(&order[tab][opp], hands[opp].len());
+            row.fill(4 * so as u16);
+            for (cell, &h) in row.iter_mut().zip(&order[tab][own]) {
+                let same = game.same_hand_index[own][h as usize];
+                if same != u16::MAX {
+                    *cell = 4 * pos[same as usize];
+                }
             }
         });
         if s.street != 2 {
@@ -211,23 +223,21 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
         }
 
         // per card, the hands of player `own` that hold it, in ascending strength
-        let rows: Vec<(Vec<u16>, Vec<u16>)> = into_par_iter(0..s.num_tabs)
+        let rows: Vec<(Vec<u16>, Vec<u32>)> = into_par_iter(0..s.num_tabs)
             .map(|tab| {
                 let mut per_card = vec![Vec::new(); DUMMY_CARD];
                 for (i, &h) in order[tab][own].iter().enumerate() {
                     let (c1, c2) = hands[own][h as usize];
-                    per_card[c1 as usize].push(i as u16);
-                    per_card[c2 as usize].push(i as u16);
+                    per_card[c1 as usize].push(4 * i as u16);
+                    per_card[c2 as usize].push(4 * i as u16);
                 }
                 let mut list = Vec::with_capacity(2 * sp);
-                let mut start = Vec::with_capacity(CARD_STARTS);
+                let mut start = Vec::with_capacity(DUMMY_CARD);
                 for cards in &per_card {
-                    start.push(list.len() as u16);
+                    start.push(pair(4 * list.len(), 4 * (list.len() + cards.len())));
                     list.extend_from_slice(cards);
                 }
-                start.push(list.len() as u16);
-                list.resize(2 * sp, sp as u16);
-                start.push(list.len() as u16);
+                list.resize(2 * sp, 4 * sp as u16);
                 (list, start)
             })
             .collect();
@@ -243,7 +253,7 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
                 let strength = strengths[tab].unwrap();
                 let mine = &strength[own][1..strength[own].len() - 1];
                 let theirs = &strength[opp][1..strength[opp].len() - 1];
-                let mut start = [0u16; CARD_STARTS];
+                let mut start = [0; DUMMY_CARD + 1];
                 for item in theirs {
                     let (c1, c2) = hands[opp][item.index as usize];
                     start[c1 as usize + 1] += 1;
@@ -252,11 +262,11 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
                 for c in 0..DUMMY_CARD {
                     start[c + 1] += start[c];
                 }
-                start[DUMMY_CARD + 1] = 2 * so as u16;
 
-                let mut lohi = vec![(so as u32) << 16; sp];
-                let pad = start[DUMMY_CARD] as u32 | (start[DUMMY_CARD + 1] as u32) << 16;
-                let mut pos = vec![pad; 2 * sp];
+                let mut lohi = vec![0; sp];
+                let mut pos = vec![0; 2 * sp];
+                let end = 4 * start[DUMMY_CARD];
+                pos[sp + mine.len()..].fill(pair(end, end));
                 let mut sweep = |strict: bool, shift: u32| {
                     let mut at = start;
                     let mut i = 0;
@@ -272,10 +282,12 @@ fn build_hand_tables(game: &PostFlopGame, s: &mut StreetBoards, dealt: &[(Card, 
                         }
                         let (c1, c2) = hands[own][item.index as usize];
                         let mask = !(0xffffu32 << shift);
-                        let put = |cell: &mut u32, v: u32| *cell = *cell & mask | v << shift;
-                        put(&mut lohi[j], i as u32);
-                        put(&mut pos[j], at[c1 as usize] as u32);
-                        put(&mut pos[sp + j], at[c2 as usize] as u32);
+                        let put = |cell: &mut u32, v: usize| {
+                            *cell = *cell & mask | (4 * v as u32) << shift;
+                        };
+                        put(&mut lohi[j], i);
+                        put(&mut pos[j], at[c1 as usize]);
+                        put(&mut pos[sp + j], at[c2 as usize]);
                     }
                 };
                 sweep(true, 0);
@@ -297,7 +309,7 @@ fn link_to_itself(s: &mut StreetBoards) {
     s.num_cards = 1;
     s.back_board = vec![0];
     for p in 0..2 {
-        s.gather[p] = (0..s.stride[p] as u16).collect();
+        s.gather[p] = (0..s.stride[p] as u16).map(|i| 4 * i).collect();
         s.back[p] = s.gather[p].clone();
     }
 }
@@ -380,15 +392,15 @@ fn link_parent(
         s.gather[p] = fill_rows(s.boards.len(), stride, |b, row| {
             let board = &s.boards[b];
             let up_tab = up.boards[board.parent as usize].tab as usize;
-            row.fill(up_stride as u16);
+            row.fill(4 * up_stride as u16);
             for (cell, &h) in row.iter_mut().zip(&s.order[board.tab as usize][p]) {
-                *cell = up_pos[up_tab][h as usize];
+                *cell = 4 * up_pos[up_tab][h as usize];
             }
         });
 
         s.back[p] = fill_rows(parents.len() * nc, up_stride, |i, row| {
             let pb = i / nc;
-            row.fill(stride as u16);
+            row.fill(4 * stride as u16);
             let (child, c) = cards[i];
             if child == NONE {
                 return;
@@ -405,7 +417,7 @@ fn link_parent(
             for (cell, &h) in row.iter_mut().zip(&up.order[up_tab][p]) {
                 let at = child_pos[source[h as usize] as usize];
                 if at != u16::MAX {
-                    *cell = at;
+                    *cell = 4 * at;
                 }
             }
         });

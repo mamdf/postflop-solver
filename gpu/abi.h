@@ -15,8 +15,11 @@ typedef int32_t i32;
 // Hands covered by one quantisation scale: one warp, four hands per lane.
 #define PFS_CHUNK 128
 
-// Dummy card of the padding hands. Cards 0..51, dummy 52, then one end marker.
-#define PFS_CARDS 53
+// Rows of the per-card arrays: cards 0..51, the dummy card of the padding hands (no reach) and all
+// the cards together.
+#define PFS_DUMMY 52
+#define PFS_ALL 53
+#define PFS_CARDS 54
 
 // Largest number of actions of a node.
 #define PFS_MAX_ACTIONS 16
@@ -60,9 +63,9 @@ struct ActDesc {
 
 // A node of the river. Slots are vectors in the shared memory of the block that walks the tree.
 struct RiverOp {
-    u64 store;
-    u32 scale;
+    u64 regret, strat, scale;  // addresses of board 0
     i32 lock;
+    u32 step;                  // elements per board
     float af, aw, al, at;
     u8 acts[PFS_MAX_ACTIONS];  // ACT_* << 6 | slot to write (opponent) or to read (traverser)
     u8 reach;                  // slot of the opponent's reach
@@ -98,11 +101,14 @@ struct Params {
     u64 reach, cfv, up_reach, up_cfv;
     // Descriptors.
     u64 nodes, acts, slots, lines, groups, boards;
-    // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`).
-    u64 cards_own, cards_opp;     // u32: same | c1 << 16 | c2 << 24
+    // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`). Positions are byte offsets in
+    // arrays of 32-bit words.
+    u64 cards_own, cards_opp;     // u32: 8 * c1 | 8 * c2 << 16
+    u64 same_own;                 // u16: the same hand of the opponent
     u64 lohi_own;                 // u32: lo | hi << 16
     u64 pos_own;                  // u32 x 2: positions in the opponent's card lists
-    u64 list_opp, start_opp;      // u16
+    u64 list_opp;                 // u16
+    u64 start_opp;                // u32 per card: first entry of its list | end << 16
     // Chance tables.
     u64 gather;                   // u16: hand of the parent street, per board
     u64 back;                     // u16: hand of the child board, per parent board and card
@@ -117,7 +123,8 @@ struct Params {
     u32 up_so, up_sp;
     u32 n_cards;                  // cards per parent board in the `back` tables
     u32 player;                   // traverser
+    u32 sh_s, sh_slots, sh_slot;  // shared memory: see `Shared`
     float alpha, beta;            // discounts of the positive and negative regrets
     float keep, gain;             // new strategy sum = stored * keep + strategy * gain
-    float chance;                 // 1 / number of cards the chance node can deal
+    float chance;                 // 1 / number of turn cards, for `chance_fwd`
 };

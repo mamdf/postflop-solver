@@ -75,8 +75,8 @@ FN void shared_add(u32* p, u32 v) { atomicAdd(p, v); }
 FN float fma_(float a, float b, float c) { return __fmaf_rn(a, b, c); }
 FN u32 bits(float a) { return __float_as_uint(a); }
 
-// Sum over the block. `tmp` holds one word per warp and must be free from the previous `SYNC` to
-// the next one. Blocks have at most 32 warps, so a second reduction runs with a warp per lane.
+// Sum over the block. `tmp` holds a word per warp and must be free from the previous `SYNC` to the
+// next one. Blocks have at most 16 warps, so each half of a warp can reduce over them.
 FN void block_sum(LV<float>& x, LV<float>& out, float* tmp, u32 threads) {
     const u32 lane = threadIdx.x & 31, nw = threads >> 5;
     float s = x.v;
@@ -84,38 +84,31 @@ FN void block_sum(LV<float>& x, LV<float>& out, float* tmp, u32 threads) {
     if (nw > 1) {
         if (lane == 0) tmp[threadIdx.x >> 5] = s;
         __syncthreads();
-        s = lane < nw ? tmp[lane] : 0.f;
-        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        s = (lane & 15) < nw ? tmp[lane & 15] : 0.f;
+        for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     }
     out.v = s;
 }
 
-// Exclusive scans of `x` and `y` over the block's threads, exact modulo 2^32, and their totals.
-// Each `tmp` holds one word per warp, with the rules of `block_sum`.
-FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32* xtmp, LV<u32>& y,
-                    LV<u32>& yout, LV<u32>& ytotal, u32* ytmp, u32 threads) {
-    const u32 lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = threads >> 5;
+// Sums of `x` and of `y` over the previous threads of the block, exact modulo 2^32. `tmp` holds two
+// words per warp, with the rules of `block_sum`.
+FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& y, LV<u32>& yout, u32* tmp, u32) {
+    const u32 lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     u32 a = x.v, b = y.v;
     for (u32 o = 1; o < 32; o <<= 1) {
         const u32 c = __shfl_up_sync(0xffffffffu, a, o), d = __shfl_up_sync(0xffffffffu, b, o);
         if (lane >= o) { a += c; b += d; }
     }
-    if (lane == 31) { xtmp[w] = a; ytmp[w] = b; }
+    if (lane == 31) *reinterpret_cast<uint2*>(tmp + 2 * w) = make_uint2(a, b);
     __syncthreads();
-    u32 c = 0, d = 0;
-    if (lane < nw) { c = xtmp[lane]; d = ytmp[lane]; }
-    for (u32 o = 1; o < 32; o <<= 1) {
-        const u32 e = __shfl_up_sync(0xffffffffu, c, o), f = __shfl_up_sync(0xffffffffu, d, o);
-        if (lane >= o) { c += e; d += f; }
+    uint2 before = make_uint2(0, 0);
+    if ((lane & 15) < w) before = *reinterpret_cast<uint2*>(tmp + 2 * (lane & 15));
+    for (int o = 8; o; o >>= 1) {
+        before.x += __shfl_xor_sync(0xffffffffu, before.x, o);
+        before.y += __shfl_xor_sync(0xffffffffu, before.y, o);
     }
-    // `c` and `d` are inclusive sums over the warps; the last lane has the totals.
-    xtotal.v = __shfl_sync(0xffffffffu, c, 31);
-    ytotal.v = __shfl_sync(0xffffffffu, d, 31);
-    c = __shfl_sync(0xffffffffu, c, w - 1);
-    d = __shfl_sync(0xffffffffu, d, w - 1);
-    if (w == 0) c = d = 0;
-    xout.v = c + a - x.v;
-    yout.v = d + b - y.v;
+    xout.v = before.x + a - x.v;
+    yout.v = before.y + b - y.v;
 }
 
 // Adds each thread's `x` to a shared word, with one access per warp.
@@ -202,8 +195,7 @@ FN void block_sum(LV<float>& x, LV<float>& out, float*, u32 threads) {
     }
     for (u32 t = 0; t < threads; t++) out.v[t] = all;
 }
-FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32*, LV<u32>& y, LV<u32>& yout,
-                    LV<u32>& ytotal, u32*, u32 threads) {
+FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& y, LV<u32>& yout, u32*, u32 threads) {
     u32 run = 0, yrun = 0;
     for (u32 t = 0; t < threads; t++) {
         xout.v[t] = run;
@@ -211,7 +203,6 @@ FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& xtotal, u32*, LV<u32>& y
         run += x.v[t];
         yrun += y.v[t];
     }
-    for (u32 t = 0; t < threads; t++) { xtotal.v[t] = run; ytotal.v[t] = yrun; }
 }
 FN void warp_max(LV<float>& x, u32 threads) {
     for (u32 w = 0; w < threads; w += 32) {
@@ -222,5 +213,13 @@ FN void warp_max(LV<float>& x, u32 threads) {
 }
 
 #endif
+
+// Word at a byte offset.
+FN u32 word(const u32* p, u32 offset) {
+    return *reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(p) + offset);
+}
+FN float word(const float* p, u32 offset) {
+    return *reinterpret_cast<const float*>(reinterpret_cast<const u8*>(p) + offset);
+}
 
 FN f4 zero_f4() { f4 r; r.v[0] = r.v[1] = r.v[2] = r.v[3] = 0.f; return r; }

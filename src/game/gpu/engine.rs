@@ -16,6 +16,7 @@ use rayon::prelude::*;
 struct TableBuffers {
     boards: Buffer,
     cards: [Buffer; 2],
+    same: [Buffer; 2],
     lohi: [Buffer; 2],
     pos: [Buffer; 2],
     list: [Buffer; 2],
@@ -87,10 +88,13 @@ pub struct GpuSolver {
     locks: Vec<Buffer>,
     root_reach: [Buffer; 2],
     root_weights: [Vec<f32>; 2],
-    chance: [f32; 3],
     vram_bytes: u64,
     profile: std::sync::Mutex<Option<Profile>>,
 }
+
+/// Probability of each card that begins a street, `chance_factor` in the CPU solver: the cards that
+/// neither player nor the board can hold.
+const CHANCE: [f32; 3] = [1.0, 1.0 / 45.0, 1.0 / 44.0];
 
 const FORWARD: usize = 0;
 const BACKWARD: usize = 1;
@@ -183,7 +187,7 @@ impl Layout {
                 children.unwrap_or(1) as usize,
             );
             let up = river.saturating_sub(1);
-            shared = shared.max(river_shared(pass, so(river), sp(river), so(up)));
+            shared = shared.max(river_shared(pass, so(river), sp(river), so(up)).bytes);
             if split[own].parts > 1 {
                 let up = sp(up);
                 river_parts = river_parts.max(pass.lines.len() * parents * split[own].parts * up);
@@ -292,8 +296,22 @@ impl GpuSolver {
 
         let mut uploaded = [Vec::new(), Vec::new()];
         for (own, passes) in passes.into_iter().enumerate() {
-            for (i, plan) in passes.into_iter().enumerate() {
+            for (i, mut plan) in passes.into_iter().enumerate() {
                 let boards = streets[i].tables.boards.len();
+                let element = if compressed { 2 } else { 4 };
+                for op in &mut plan.ops {
+                    let own_node = op.flags as u32 & NODE_OWN != 0;
+                    let player = if own_node { own } else { own ^ 1 };
+                    op.step = op.na as u32 * streets[i].tables.stride[player] as u32;
+                    op.regret = regret.ptr() + element * op.regret;
+                    op.strat = strat.ptr() + element * op.strat;
+                    op.scale = rscale.ptr() + 4 * op.scale;
+                    // The kernel does not apply the probability of the river cards to the reach.
+                    let chance = if i > 0 { CHANCE[2] } else { CHANCE[0] };
+                    for pay in [&mut op.af, &mut op.aw, &mut op.al, &mut op.at] {
+                        *pay *= chance;
+                    }
+                }
                 let mut index = Vec::with_capacity(plan.locked.len() * boards);
                 for id in &plan.locked {
                     index.extend_from_slice(&lock_rows[i][id]);
@@ -348,8 +366,6 @@ impl GpuSolver {
             locks,
             root_reach,
             root_weights,
-            // `chance_factor`: cards that neither player nor the board can hold
-            chance: [1.0, 1.0 / 45.0, 1.0 / 44.0],
             vram_bytes: bytes,
             profile: Default::default(),
             device,
@@ -481,6 +497,7 @@ impl GpuSolver {
         } else {
             (&plan.backward, self.kernel_of(mode, BACKWARD))
         };
+        let shared = params.use_shared(SharedLayout::new(so, so, 0, 0));
         for level in levels {
             (params.node0, params.n_nodes) = (level.node0, level.num_nodes);
             self.launch(&Launch {
@@ -488,7 +505,7 @@ impl GpuSolver {
                 params: &params,
                 blocks: level.num_nodes as usize * tables.boards.len(),
                 threads: threads_for(so.max(sp)),
-                shared: shared_bytes(so, so, 0),
+                shared,
             })?;
         }
         Ok(())
@@ -524,6 +541,7 @@ impl GpuSolver {
         params.n_parts = split.parts as u32;
         let [so, sp, uso, usp] =
             [params.so, params.sp, params.up_so, params.up_sp].map(|x| x as usize);
+        let shared = params.use_shared(river_shared(plan, so, sp, uso));
         self.launch(&Launch {
             kernel: match self.kernel_of(mode, RIVER) {
                 Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
@@ -533,7 +551,7 @@ impl GpuSolver {
             params: &params,
             blocks: split.blocks() * params.up_boards as usize,
             threads: threads_for(so.max(sp).max(uso).max(usp)),
-            shared: river_shared(plan, so, sp, uso),
+            shared,
         })?;
         if split.parts > 1 {
             self.launch(&Launch {
@@ -616,6 +634,7 @@ impl GpuSolver {
             boards: t.boards.ptr(),
             cards_own: t.cards[own].ptr(),
             cards_opp: t.cards[opp].ptr(),
+            same_own: t.same[own].ptr(),
             lohi_own: t.lohi[own].ptr(),
             pos_own: t.pos[own].ptr(),
             list_opp: t.list[opp].ptr(),
@@ -631,7 +650,7 @@ impl GpuSolver {
             sp: tables.stride[own] as u32,
             n_cards: tables.num_cards as u32,
             player: own as u32,
-            chance: self.chance[if i > 0 { tables.street } else { 0 }],
+            chance: CHANCE[if i > 0 { tables.street } else { 0 }],
             ..Default::default()
         };
         if tables.street == 2 {
@@ -832,8 +851,8 @@ impl Rows<'_> {
         into_par_chunks(&mut data, na * stride).for_each(|(b, out)| {
             let row = f(b);
             for a in 0..na {
-                for (cell, &h) in out[a * stride..].iter_mut().zip(self.order(b)) {
-                    *cell = row[a * hands + h as usize];
+                for (i, &h) in self.order(b).iter().enumerate() {
+                    out[place(i, a, na)] = row[a * hands + h as usize];
                 }
             }
         });
@@ -869,8 +888,8 @@ impl Rows<'_> {
                 .iter()
                 .map(|x| if whole > 0.0 { x / whole } else { 0.0 })
                 .collect();
-            let values = self.in_arena(b, |i| {
-                let x = row[i] as f32 * ratio[i % stride / CHUNK];
+            let values = self.in_arena(b, |at, hand| {
+                let x = row[at] as f32 * ratio[hand / CHUNK];
                 x.clamp(-limit, limit).round() as i16
             });
             f(b, &values, whole);
@@ -883,7 +902,9 @@ impl Rows<'_> {
         values: &Buffer,
         f: impl Fn(usize, &[(u32, T)]) + Sync + Send,
     ) -> Result<(), GpuError> {
-        self.each_board(values, |b, row: &[T]| f(b, &self.in_arena(b, |i| row[i])))
+        self.each_board(values, |b, row: &[T]| {
+            f(b, &self.in_arena(b, |at, _| row[at]))
+        })
     }
 
     fn each_board<T: Pod + Default>(
@@ -902,14 +923,17 @@ impl Rows<'_> {
     }
 
     /// Pairs the position of each valid hand and action in the arrays of the CPU with `value`, which
-    /// gets its position in a row of the GPU.
-    fn in_arena<T>(&self, board: usize, value: impl Fn(usize) -> T) -> Vec<(u32, T)> {
-        let (stride, order) = (self.stride(), self.order(board));
+    /// gets its position in a row of the GPU and that of the hand.
+    fn in_arena<T>(&self, board: usize, value: impl Fn(usize, usize) -> T) -> Vec<(u32, T)> {
+        let order = self.order(board);
         let hands = self.solver.hands(self.player);
         let mut out = Vec::with_capacity(self.na * order.len());
         for a in 0..self.na {
             for (i, &h) in order.iter().enumerate() {
-                out.push(((a * hands) as u32 + h as u32, value(a * stride + i)));
+                out.push((
+                    (a * hands) as u32 + h as u32,
+                    value(place(i, a, self.na), i),
+                ));
             }
         }
         out
@@ -933,6 +957,7 @@ impl TableBuffers {
         Ok(Self {
             boards: d.upload_new(&t.boards)?,
             cards: take(d, &mut t.cards)?,
+            same: take(d, &mut t.same)?,
             lohi: take(d, &mut t.lohi)?,
             pos: take(d, &mut t.pos)?,
             list: take(d, &mut t.list)?,
@@ -943,6 +968,12 @@ impl TableBuffers {
             first_child: d.upload_new(&t.first_child)?,
         })
     }
+}
+
+/// Position of a hand's action in the row of a node with `na` actions: the hands of a thread, which
+/// are four, are next to each other.
+fn place(hand: usize, action: usize, na: usize) -> usize {
+    (hand / 4 * na + action) * 4 + hand % 4
 }
 
 /// Locked strategies of a street in device order, and where the row of each board begins.
@@ -968,12 +999,14 @@ fn lock_table(
             }
             row.push(data.len() as u64);
             let order = &tables.order[tables.boards[b].tab as usize][*player];
-            for a in 0..children.len() {
-                let at = data.len();
-                data.resize(at + stride, -1.0);
-                for (cell, &h) in data[at..].iter_mut().zip(order) {
+            let (at, na) = (data.len(), children.len());
+            data.resize(at + na * stride, -1.0);
+            for a in 0..na {
+                for (i, &h) in order.iter().enumerate() {
                     let x = lock[a * hands + h as usize];
-                    *cell = if x.is_sign_positive() { x } else { -1.0 };
+                    if x.is_sign_positive() {
+                        data[at + place(i, a, na)] = x;
+                    }
                 }
             }
         }
@@ -982,9 +1015,9 @@ fn lock_table(
     (data, rows)
 }
 
-fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> usize {
+fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> SharedLayout {
     let longest = so.max(sp);
-    shared_bytes(so, longest.max(up_so), plan.river_slots * longest)
+    SharedLayout::new(so, longest.max(up_so), plan.river_slots, longest)
 }
 
 /// Threads of a block: each one handles four hands.
