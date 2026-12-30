@@ -56,6 +56,7 @@ fn main() {
         println!("== {name}: {:?} hands, {:.2} GiB", [game.private_cards(0).len(), game.private_cards(1).len()], if bits16 { m.1 } else { m.0 } as f64 / (1u64 << 30) as f64);
         let mut cfg = GpuConfig { compression: bits16, ..Default::default() };
         if let Ok(x) = std::env::var("BLOCKS") { cfg.river_blocks = x.parse().unwrap(); }
+        game.allocate_memory(bits16);
         for v in &args[5..] {
             let l = Sched::parse(v);
             *SCHED.lock().unwrap() = Some(l.clone());
