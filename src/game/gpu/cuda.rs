@@ -168,12 +168,12 @@ impl Cuda {
 
     unsafe fn load_kernels(&mut self) -> Result<(), GpuError> {
         // a copy, because the image must be aligned
-        let mut image = vec![0u64; KERNELS_IMAGE.len().div_ceil(8)];
-        std::ptr::copy_nonoverlapping(
-            KERNELS_IMAGE.as_ptr(),
-            image.as_mut_ptr() as *mut u8,
-            KERNELS_IMAGE.len(),
-        );
+        let file = std::env::var("PFS_KERNELS")
+            .ok()
+            .and_then(|path| std::fs::read(path).ok());
+        let bytes = file.as_deref().unwrap_or(KERNELS_IMAGE);
+        let mut image = vec![0u64; bytes.len().div_ceil(8)];
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), image.as_mut_ptr() as *mut u8, bytes.len());
         let mut log = vec![0u8; 8192];
         let mut options = [JIT_ERROR_LOG_BUFFER, JIT_ERROR_LOG_BUFFER_SIZE];
         let mut values = [log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
