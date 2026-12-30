@@ -24,6 +24,17 @@ Not the concurrency locks of `mutex_like.rs`. API: `src/game/interpreter.rs`,
 - Evaluating another solver's strategy: rustdoc of `src/profile.rs`. Dumps are GBs:
   run deliberately, full power, in the background.
 
+## GPU (`gpu` feature)
+
+`gpu/*.cu` are the CUDA kernels and `src/game/gpu/` runs them. They must do the updates of
+`src/solver.rs` in the same order: change both together.
+
+- After changing `gpu/*.cu` or `gpu/*.h`, commit the `gpu/kernels.fatbin` of `gpu/build.sh` (needs `nvcc`).
+- Parity tests, without a GPU: `cargo test --features gpu-host --lib gpu::` with the caps of
+  `just test-agent`. On a real one: the same with `PFS_TEST_GPU=1`.
+- Do not compare long solves number by number: rounding moves the setbacks of discounted CFR to
+  another iteration. Compare half iterations, or averages over many flops (`examples/gpu_parity.rs`).
+
 ## Cross-repo consumers
 
 Before changing the exposed surface, run from the workspace root:

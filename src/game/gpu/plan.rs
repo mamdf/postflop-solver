@@ -78,10 +78,9 @@ impl Tree {
             };
             let mut next = Vec::new();
             for (parent, arena) in roots {
-                let line = street.lines.len();
                 let root = street.nodes.len();
                 street.lines.push(Line { root, parent });
-                tree.add_node(game, &mut street, line, 0, arena, &mut next)?;
+                tree.add_node(game, &mut street, 0, arena, &mut next)?;
             }
             tree.streets.push(street);
             roots = next;
@@ -96,7 +95,6 @@ impl Tree {
         &mut self,
         game: &PostFlopGame,
         street: &mut Street,
-        line: usize,
         depth: usize,
         arena: Vec<u32>,
         next: &mut Vec<(usize, Vec<u32>)>,
@@ -167,7 +165,7 @@ impl Tree {
                 let arena = arena
                     .map(|&i| i + game.node_arena[i as usize].lock().children_offset + action)
                     .collect();
-                children.push(self.add_node(game, street, line, depth + 1, arena, next)?);
+                children.push(self.add_node(game, street, depth + 1, arena, next)?);
             }
             street.nodes[id].kind = Kind::Action { player, children };
         }
