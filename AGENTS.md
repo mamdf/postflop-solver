@@ -31,7 +31,9 @@ Not the concurrency locks of `mutex_like.rs`. API: `src/game/interpreter.rs`,
 
 - After changing `gpu/*.cu` or `gpu/*.h`, commit the `gpu/kernels.fatbin` of `gpu/build.sh` (needs `nvcc`).
 - Parity tests, without a GPU: `cargo test --features gpu-host --lib gpu::` with the caps of
-  `just test-agent`. On a real one: the same with `PFS_TEST_GPU=1`.
+  `just test-agent`. On a real one: the same with `PFS_TEST_GPU=1`. Run
+  them on a real Blackwell after building the kernels again: NVIDIA documents that `nvcc` 12.8 to 13.0
+  can miscompile for it. The committed ones (12.9) pass.
 - Do not compare long solves number by number: rounding moves the setbacks of discounted CFR to
   another iteration. Compare half iterations, or averages over many flops (`examples/gpu_parity.rs`).
 
