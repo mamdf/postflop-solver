@@ -45,7 +45,14 @@ fn main() {
             } else {
                 solve_with_result(&mut game, iterations, 0.0, false)
             };
-            (result.exploitability, compute_current_ev(&game)[0])
+            // Of the strategy that the game got, whatever the GPU says.
+            let exploitability = compute_exploitability(&game);
+            let told = result.exploitability;
+            assert!(
+                (exploitability - told).abs() <= 1e-2 * exploitability,
+                "the solve tells {told}, and what it stored has {exploitability}"
+            );
+            (exploitability, compute_current_ev(&game)[0])
         });
         ratios += (gpu.0 as f64 / cpu.0 as f64).ln();
         worst_ev = worst_ev.max((gpu.1 - cpu.1).abs());

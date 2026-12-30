@@ -100,6 +100,8 @@ pub struct GpuSolver {
     pub(super) shape: Shape,
     pub(super) locks_fingerprint: u64,
     pub(super) merged: Option<MergedSuits>,
+    /// [`MergedSuits::first_hands`] of each street and player, empty if no suits are merged.
+    pub(super) first_hands: Vec<[Buffer; 2]>,
     profile: std::sync::Mutex<Option<Profile>>,
     _commit: Commit,
 }
@@ -136,6 +138,12 @@ impl Shape {
 /// Probability of each card that begins a street, `chance_factor` in the CPU solver: the cards that
 /// neither player nor the board can hold.
 const CHANCE: [f32; 3] = [1.0, 1.0 / 45.0, 1.0 / 44.0];
+
+/// Iterations after which `step` evens out the hands that differ in merged suits. The rounding
+/// separates them and the iterations make the difference grow, although a game that merges suits is
+/// only right if they play the same. A solve measures the exploitability as often, right after it, so
+/// that it is that of the strategy which the game gets.
+pub(super) const MERGE_EVERY: u32 = 10;
 
 const FORWARD: usize = 0;
 const BACKWARD: usize = 1;
@@ -241,6 +249,7 @@ impl Layout {
 
         let merged = MergedSuits::of(game);
         let asymmetry = merged.as_ref().map_or(0.0, |merged| merged.asymmetry(game));
+        let merged = merged.filter(|merged| asymmetry == 0.0 && !merged.is_empty());
 
         // Equity tables, if somebody can be all-in before the river.
         let mut equity = [0; 2];
@@ -272,6 +281,9 @@ impl Layout {
             bytes += street.tables.bytes() + 4 * locks::num_values(game, street) as u64;
             let boards = street.tables.boards.len();
             bytes += passes.iter().map(|p| p[i].bytes(boards)).sum::<u64>();
+            if merged.is_some() {
+                bytes += 2 * (boards * street.tables.stride.iter().sum::<usize>()) as u64;
+            }
         }
         Ok(Self {
             tree,
@@ -281,7 +293,7 @@ impl Layout {
             river_parts,
             equity,
             shared,
-            merged: merged.filter(|_| asymmetry == 0.0),
+            merged,
             compressed,
             bytes,
         })
@@ -366,11 +378,17 @@ impl GpuSolver {
         let mut tables = Vec::new();
         let mut lock_values = Vec::new();
         let mut lock_rows = Vec::new();
+        let mut first_hands = Vec::new();
         for street in &mut streets {
             tables.push(TableBuffers::new(d, &mut street.tables)?);
             let (values, rows) = locks::upload(game, d, street)?;
             lock_values.push(values);
             lock_rows.push(rows);
+            let first = |player| match &merged {
+                Some(merged) => d.upload_new(&merged.first_hands(game, street, player)),
+                None => Ok(Buffer::empty()),
+            };
+            first_hands.push([first(0)?, first(1)?]);
         }
 
         let mut uploaded = [Vec::new(), Vec::new()];
@@ -458,6 +476,7 @@ impl GpuSolver {
             shape: Shape::of(game),
             locks_fingerprint: locks::fingerprint(game),
             merged,
+            first_hands,
             profile: Default::default(),
             _commit: commit,
             device,
@@ -512,6 +531,9 @@ impl GpuSolver {
     pub fn step(&mut self, current_iteration: u32) -> Result<(), GpuError> {
         for player in 0..2 {
             self.step_player(player, current_iteration)?;
+        }
+        if (current_iteration + 1) % MERGE_EVERY == 0 {
+            self.merge_hands(true)?;
         }
         self.device.sync()
     }

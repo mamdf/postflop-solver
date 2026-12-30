@@ -284,12 +284,24 @@ fn check_end(spot: &Spot, compressed: bool) {
         game.allocate_memory(compressed);
         game
     });
+    fill_with_random_strategies(&games[0]);
+    let [cpu, gpu] = &mut games;
+    let mut solver = GpuSolver::new(gpu, &config()).unwrap();
+    solver.load_state(cpu).unwrap();
+    solver.write_back(cpu, false).unwrap();
+    finalize(cpu);
+    solver.finalize(gpu).unwrap();
+    check_solved(cpu, gpu);
+}
+
+fn fill_with_random_strategies(game: &PostFlopGame) {
+    let compressed = game.is_memory_allocated().unwrap();
     let mut seed = 1u32;
     let mut random = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         seed >> 16
     };
-    for node in &games[0].node_arena {
+    for node in &game.node_arena {
         let mut node = node.lock();
         if node.is_terminal() || node.is_chance() {
             continue;
@@ -317,13 +329,6 @@ fn check_end(spot: &Spot, compressed: bool) {
             row.for_each(|(i, x)| *x = random() as f32 * weight(i));
         }
     }
-    let [cpu, gpu] = &mut games;
-    let mut solver = GpuSolver::new(gpu, &config()).unwrap();
-    solver.load_state(cpu).unwrap();
-    solver.write_back(cpu, false).unwrap();
-    finalize(cpu);
-    solver.finalize(gpu).unwrap();
-    check_solved(cpu, gpu);
 }
 
 #[test]
@@ -385,6 +390,60 @@ fn flop_isomorphism() {
         board: "QhQd2c",
         ..FLOP
     });
+}
+
+/// The rounding separates the hands that differ in merged suits, more in each iteration, so `step` has
+/// to even them out: here they begin far apart.
+#[test]
+fn merged_suits_stay_together() {
+    for (board, compressed) in [
+        ("QhJh2h", false),
+        ("QhJh2h", true),
+        ("QhQd2c", false),
+        ("QhQd2c", true),
+    ] {
+        let mut game = game(&Spot { board, ..FLOP });
+        game.allocate_memory(compressed);
+        fill_with_random_strategies(&game);
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        solver.load_state(&game).unwrap();
+        solver.step(engine::MERGE_EVERY - 1).unwrap();
+        let exploitability = solver.exploitability().unwrap();
+        // Without it, the copy brings what the GPU really has.
+        let merged = solver.merged.take().unwrap();
+        solver.write_back(&mut game, true).unwrap();
+        // The 16-bit regrets of two hands can have different scales.
+        let tolerance = if compressed { 4e-5 } else { 0.0 };
+        let mut compared = 0;
+        for (i, node) in game.node_arena.iter().enumerate() {
+            let node = node.lock();
+            if node.is_terminal() || node.is_chance() {
+                continue;
+            }
+            let [regrets, strategy] = storage(&node, compressed);
+            let hands = game.private_cards[node.player()].len();
+            let largest = regrets.iter().fold(0f32, |m, x| m.max(x.abs()));
+            for &(hand, other) in merged.repeated(&node, node.player()) {
+                for a in 0..node.num_actions() {
+                    let [x, y] = [hand, other].map(|hand| a * hands + hand as usize);
+                    assert_eq!(strategy[x], strategy[y], "{board}, node {i}, strategy");
+                    let distance = (regrets[x] - regrets[y]).abs();
+                    assert!(
+                        distance <= tolerance * largest,
+                        "{board}, node {i}, regrets: {distance:e} of {largest:e}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 0);
+        close(
+            compute_exploitability(&game),
+            exploitability,
+            exploitability * 1e-3,
+            "exploitability of what is stored",
+        );
+    }
 }
 
 #[test]
