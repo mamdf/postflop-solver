@@ -1046,10 +1046,10 @@ impl TableBuffers {
     }
 }
 
-/// Position of a hand's action in the row of a node with `na` actions: the hands of a thread, which
-/// are four, are next to each other.
+/// Position of a hand's action in the row of a node with `na` actions: the actions of each pair of
+/// hands are next to each other.
 fn place(hand: usize, action: usize, na: usize) -> usize {
-    (hand / 4 * na + action) * 4 + hand % 4
+    (hand / 2 * na + action) * 2 + hand % 2
 }
 
 /// Locked strategies of a street in device order, and where the row of each board begins.

@@ -8,6 +8,8 @@ fn main() {
         .std("c++17")
         .opt_level(3)
         .flag("-xc++")
+        // The kernels read the same memory as integers and as floats.
+        .flag("-fno-strict-aliasing")
         .file("gpu/kernels.cu")
         .warnings(false)
         .compile("pfs_gpu_host");

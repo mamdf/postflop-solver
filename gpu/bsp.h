@@ -225,3 +225,4 @@ FN float word(const float* p, u32 offset) {
 }
 
 FN f4 zero_f4() { f4 r; r.v[0] = r.v[1] = r.v[2] = r.v[3] = 0.f; return r; }
+FN u4 zero_u4() { u4 r; r.v[0] = r.v[1] = r.v[2] = r.v[3] = 0; return r; }
