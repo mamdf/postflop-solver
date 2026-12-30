@@ -546,6 +546,27 @@ impl GpuSolver {
         self.device.sync()
     }
 
+    /// Lab: after half an iteration of `own`, the nodes of each line of the river on each turn board
+    /// and the part of the opponent's range that gets there.
+    pub fn lab_lines(&mut self, own: usize, current_iteration: u32) -> Vec<(usize, f64)> {
+        self.step_player(own, current_iteration).unwrap();
+        self.device.sync().unwrap();
+        let river = self.streets.len() - 1;
+        let up = river - 1;
+        let boards = self.streets[up].tables.boards.len();
+        let so = self.streets[up].tables.stride[own ^ 1];
+        let total: f64 = self.root_weights[own ^ 1].iter().map(|&x| x as f64).sum();
+        let mut out = Vec::new();
+        for line in &self.passes[own][river].plan.programs {
+            let mut reach = vec![0f32; boards * so];
+            self.device.download(&self.vectors[up].reach, line.up_reach as usize * boards * so, &mut reach).unwrap();
+            for b in reach.chunks(so) {
+                out.push((line.steps.len(), b.iter().map(|&x| x as f64).sum::<f64>() / total));
+            }
+        }
+        out
+    }
+
     /// The half of an iteration that updates one player.
     pub(super) fn step_player(
         &mut self,

@@ -79,6 +79,20 @@ fn main() {
             let start = std::time::Instant::now();
             let (mut next, mut out, mut e, mut fine, mut checks) = (0, String::new(), 100.0f32, false, 0.0);
             let mut done = 0;
+            if std::env::var("LINES").is_ok() {
+                let mut t = 0;
+                for stop in [10, 30, 60, 100, 200] {
+                    while t < stop { s.step(t).unwrap(); t += 1; }
+                    for own in 0..2 {
+                        let l = s.lab_lines(own, t);
+                        let all: usize = l.iter().map(|x| x.0).sum();
+                        let part = |e: f64| 100.0 * l.iter().filter(|x| x.1 < e).map(|x| x.0).sum::<usize>() as f64 / all as f64;
+                        println!("{name} t={t} traverser {own}: work below 1e-1 {:.0}% 1e-2 {:.0}% 1e-3 {:.0}% 1e-4 {:.0}% 1e-5 {:.0}% 0 {:.0}%", part(1e-1), part(1e-2), part(1e-3), part(1e-4), part(1e-5), part(1e-20));
+                    }
+                    t += 1;
+                }
+                continue;
+            }
             if std::env::var("PROFILE").is_ok() {
                 for t in 0..5 { s.step(t).unwrap(); }
                 let p = s.profile_step(5).unwrap();
