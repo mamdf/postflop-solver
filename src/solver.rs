@@ -24,25 +24,53 @@ pub struct SolveResult {
     pub num_iterations: u32,
 }
 
-impl DiscountParams {
-    pub fn new(current_iteration: u32) -> Self {
-        // 0, 1, 4, 16, 64, 256, ...
-        let nearest_lower_power_of_4 = match current_iteration {
-            0 => 0,
-            x => 1 << ((x.leading_zeros() ^ 31) & !1),
-        };
-
-        let t_alpha = (current_iteration as i32 - 1).max(0) as f64;
-        let t_gamma = (current_iteration - nearest_lower_power_of_4) as f64;
-
-        let pow_alpha = t_alpha * t_alpha.sqrt();
-        let pow_gamma = (t_gamma / (t_gamma + 1.0)).powi(3);
-
-        Self {
-            alpha_t: (pow_alpha / (pow_alpha + 1.0)) as f32,
-            beta_t: 0.5,
-            gamma_t: pow_gamma as f32,
+/// Lab: discount schedule.
+#[derive(Clone, Debug)]
+pub struct Sched {
+    pub a0: f64, pub a1: f64, pub an: f64,
+    pub b: f64, pub late: u32, pub be: f64,
+    pub g: f64, pub pow4: bool, pub resets: Vec<u32>, pub gs: f64,
+    /// stride of the average: s1 until iteration n1, s2 until the exploitability is below x2 (% of the pot)
+    pub s1: u32, pub n1: u32, pub s2: u32, pub x2: f64,
+}
+impl Default for Sched {
+    fn default() -> Self {
+        Sched { a0: 1.5, a1: 1.5, an: 1.0, b: 0.5, late: 0, be: 0.5, g: 3.0, pow4: true, resets: vec![], gs: 0.0, s1: 1, n1: 0, s2: 1, x2: 0.0 }
+    }
+}
+impl Sched {
+    pub fn parse(s: &str) -> Self {
+        let mut l = Sched::default();
+        for kv in s.split(',').filter(|x| !x.is_empty()) {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
+            let f: f64 = v.parse().unwrap();
+            match k {
+                "a" => { l.a0 = f; l.a1 = f; } "a0" => l.a0 = f, "a1" => l.a1 = f, "an" => l.an = f,
+                "b" => l.b = f, "late" => l.late = f as u32, "be" => l.be = f, "g" => l.g = f, "gs" => l.gs = f,
+                "r" => { l.pow4 = false; if f > 0.0 { l.resets.push(f as u32); } }
+                "s1" => l.s1 = f as u32, "n1" => l.n1 = f as u32, "s2" => l.s2 = f as u32, "x2" => l.x2 = f,
+                _ => panic!("{k}"),
+            }
         }
+        l
+    }
+}
+pub static SCHED: std::sync::Mutex<Option<Sched>> = std::sync::Mutex::new(None);
+/// Lab: iteration at which the average took its last strategy, and the stride of now.
+pub static STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+impl DiscountParams {
+    pub fn new(t: u32) -> Self {
+        let l = SCHED.lock().unwrap().clone().unwrap_or_default();
+        let last = if l.pow4 { match t { 0 => 0, x => 1 << ((x.leading_zeros() ^ 31) & !1) } }
+            else { l.resets.iter().copied().filter(|&r| r <= t).max().unwrap_or(0) };
+        let ta = (t as i32 - 1).max(0) as f64;
+        let a = l.a0 + (l.a1 - l.a0) * (t as f64 / l.an).min(1.0);
+        let pa = ta.powf(a);
+        let beta = if l.late > 0 && t > l.late { let x = (t as f64).powf(l.be); x / (x + 1.0) } else { l.b };
+        let tg = (t - last) as f64;
+        let gamma = if t == last { 0.0 } else { ((tg + l.gs) / (tg + l.gs + 1.0)).powf(l.g) };
+        Self { alpha_t: (pa / (pa + 1.0)) as f32, beta_t: beta as f32, gamma_t: gamma as f32 }
     }
 }
 

@@ -63,3 +63,7 @@ opt-level = 3
 [[example]]
 name = "gpu_parity"
 required-features = ["gpu"]
+
+[[example]]
+name = "gpulab"
+required-features = ["gpu"]

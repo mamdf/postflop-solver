@@ -81,6 +81,7 @@ pub struct GpuSolver {
     /// Largest sum that a strategy of each player can have by now: that of the hands that always
     /// took the same action. 16-bit strategies are fractions of it.
     pub(super) strat_total: [f64; 2],
+    pub(super) pending: [Vec<f64>; 2],
     /// Vectors of the flop and turn. A game that begins on the river has a single entry, for the
     /// chance node that comes before it.
     pub(super) vectors: Vec<Vectors>,
@@ -463,6 +464,7 @@ impl GpuSolver {
             regret,
             rscale,
             strat_total: [0.0; 2],
+            pending: Default::default(),
             vectors,
             river_parts,
             equity,
@@ -544,13 +546,22 @@ impl GpuSolver {
         current_iteration: u32,
     ) -> Result<(), GpuError> {
         let params = DiscountParams::new(current_iteration);
-        let before = params.gamma_t as f64 * self.strat_total[player];
-        let after = before + 1.0;
-        let (keep, gain) = if self.compressed {
-            ((before / after) as f32, (u16::MAX as f64 / after) as f32)
+        // Lab: the average takes one strategy of each `stride`, with the weight of all of them.
+        let stride = crate::solver::STRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        self.pending[player].push(params.gamma_t as f64);
+        let take = self.pending[player].len() >= stride as usize;
+        let (mut decay, mut weight) = (1.0, 0.0);
+        for g in &self.pending[player] { decay *= g; weight = weight * g + 1.0; }
+        let before = decay * self.strat_total[player];
+        let after = before + weight;
+        let (keep, gain) = if !take {
+            (1.0, 0.0)
+        } else if self.compressed {
+            ((before / after) as f32, (weight * u16::MAX as f64 / after) as f32)
         } else {
-            (params.gamma_t, 1.0)
+            (decay as f32, weight as f32)
         };
+        let after = if take { self.pending[player].clear(); after } else { self.strat_total[player] };
         self.strat_total[player] = after;
         let mode = Mode::Solve {
             alpha: params.alpha_t,
