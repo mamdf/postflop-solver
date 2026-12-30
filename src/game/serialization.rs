@@ -267,6 +267,9 @@ impl Decode<()> for PostFlopGame {
         // game tree
         game.node_arena = Decode::decode(decoder)?;
 
+        // A file of an older version can have locks that `keep_lock` changes.
+        let locks = std::mem::take(&mut game.locking_strategy);
+
         // It takes over what was set aside for the file.
         game.held_memory = Held::of_load();
         game.count_memory();
@@ -274,6 +277,9 @@ impl Decode<()> for PostFlopGame {
         // initialization
         game.check_card_config().map_err(DecodeError::OtherString)?;
         game.init_card_fields();
+        for (index, lock) in locks {
+            game.keep_lock(index, lock);
+        }
         game.init_interpreter();
         game.back_to_root();
 

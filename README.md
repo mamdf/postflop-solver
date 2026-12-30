@@ -125,6 +125,8 @@ with compression, on two machines:
 | `turn` | under 5 MiB | 0.13 | 0.08 | 0.16 | 0.11 |
 | `river` | under 5 MiB | 0.005 | 0.043 | 0.005 | 0.066 |
 
+- Games that merge suits, such as `srp`, now take 5 to 6% more per iteration than in the table, to
+  keep the merged hands equal: 23.8 ms on the RTX PRO 4500.
 - Besides the iterations, a solve on the RTX 5060 Ti takes about 0.45 s in `full`, 0.7 s in `srp` and
   0.02 s in `medium`, most of it to store the strategy and the values in the game.
 - A small game is faster on the CPU, and starting the GPU takes some 0.15 s more. In a program that
@@ -134,7 +136,9 @@ with compression, on two machines:
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river
   (`remove_lines`), and, when somebody can be all-in before the river, locks that play the suits
   merged by isomorphism in different ways. They give an error and leave the game ready for the CPU.
-  `with_config_isomorphism(.., false)` merges no suits, so then the GPU takes such locks.
+- Neither the CPU nor the GPU solves such locks well, with all-ins or without, and they do not tell:
+  the strategies and the exploitability are wrong. For them, build the game with
+  `with_config_isomorphism(.., false)`, which merges no suits and works on both.
 - Measure your GPU: `cargo run --release --features gpu --example gpu_bench`. Compare the results
   with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`.
 - The kernels are compiled already (`gpu/kernels.fatbin`): machine code for Blackwell, and for older
@@ -142,8 +146,9 @@ with compression, on two machines:
   `gpu/*.cu` or `gpu/*.h`, run `gpu/build.sh`, which needs `nvcc`.
 - Two long solves do not go step by step together: discounted CFR has sudden setbacks (the
   exploitability jumps and then falls again), and the rounding decides at which iteration. Over 60
-  random flops, the exploitability after 200 iterations was on average the same (ratio 1.01). Both
-  have as many setbacks, some of them of 10 times or more.
+  random flops, the exploitability after 200 iterations was on average 1.02 times that of the CPU,
+  with a median of 1.00. After 1000 iterations the median was 0.98 with compression (86 flops) and
+  1.00 without (40 flops), and both had about as many setbacks, some of them of 10 times or more.
 - `cargo test --features gpu-host --lib gpu::` compiles the kernels for the CPU and compares every half
   iteration with the CPU solver. With `PFS_TEST_GPU=1` it uses the GPU.
 

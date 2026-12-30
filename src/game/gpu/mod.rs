@@ -2,8 +2,9 @@
 //!
 //! The kernels (`gpu/kernels.cu`) do the same updates in the same order as
 //! [`solve_step`](crate::solve_step), so a solve reaches the same strategy as on the CPU up to
-//! rounding. A game that the GPU cannot take gives an error instead of a wrong answer; the caller
-//! then solves it on the CPU.
+//! rounding. A game that the GPU cannot take gives an error, and the caller then solves it on the
+//! CPU. What the CPU does not solve well, the GPU does not either: see the locks of merged suits in
+//! [`lock_current_strategy`](PostFlopGame::lock_current_strategy).
 
 mod abi;
 mod commit;

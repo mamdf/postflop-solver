@@ -3,7 +3,7 @@ use crate::interface::{Game, GameNode};
 use crate::range::*;
 use crate::solver::*;
 use crate::utility::*;
-use crate::BunchingData;
+use crate::{BetSizeOptions, BunchingData};
 
 #[test]
 fn all_check_all_range() {
@@ -2019,6 +2019,179 @@ fn isomorphism_off_honours_asymmetric_locks() {
     assert_eq!(game.strategy()[hh], 1.0);
     game.apply_history(&b);
     assert_eq!(game.strategy()[n + hs], 1.0);
+}
+
+/// A turn on which the river merges diamonds and spades.
+pub(super) fn game_with_merged_suits(board: &str) -> PostFlopGame {
+    let card_config = CardConfig {
+        range: [
+            "AA,QQ,AKs,A5s,KTs,76s".parse().unwrap(),
+            "JJ,22,AQs,KQo,T9s,87s:0.5".parse().unwrap(),
+        ],
+        flop: flop_from_str(&board[..6]).unwrap(),
+        turn: card_from_str(&board[6..]).unwrap(),
+        ..Default::default()
+    };
+    let sizes: BetSizeOptions = ("60%,a", "a").try_into().unwrap();
+    let tree_config = TreeConfig {
+        initial_state: BoardState::Turn,
+        starting_pot: 100,
+        effective_stack: 200,
+        turn_bet_sizes: [sizes.clone(), sizes.clone()],
+        river_bet_sizes: [sizes.clone(), sizes],
+        ..Default::default()
+    };
+    PostFlopGame::with_config(card_config, ActionTree::new(tree_config).unwrap()).unwrap()
+}
+
+/// Locks the root to a strategy that depends on the ranks, with a noise of up to `noise`.
+pub(super) fn lock_root(game: &mut PostFlopGame, noise: f32) -> Vec<f32> {
+    let cards = game.private_cards(0).to_vec();
+    let actions = game.available_actions().len();
+    let mut strategy = vec![0.0; cards.len() * actions];
+    for (hand, &(x, y)) in cards.iter().enumerate() {
+        let bet =
+            0.1 * (1 + (x / 4 * 5 + y / 4) % 7) as f32 + noise * (hand * 7 % 11) as f32 / 10.0;
+        strategy[hand] = 1.0 - bet;
+        strategy[cards.len() + hand] = bet;
+    }
+    game.lock_current_strategy(&strategy);
+    strategy
+}
+
+/// What the strategy of `game` loses in the same game without merged suits, whose root is locked with
+/// `noise` too: that is what it really loses.
+pub(super) fn real_exploitability(game: &mut PostFlopGame, noise: f32) -> f32 {
+    let tree = ActionTree::new(game.tree_config.clone()).unwrap();
+    let cards = game.card_config.clone();
+    let mut whole = PostFlopGame::with_config_isomorphism(cards, tree, false).unwrap();
+    whole.allocate_memory(false);
+    lock_root(&mut whole, noise);
+    copy_strategy(game, &whole, 0, &mut Vec::new());
+    game.back_to_root();
+    compute_exploitability(&whole)
+}
+
+/// Gives `whole`, from the node of `history` on, the strategy that `game` tells for each card.
+fn copy_strategy(
+    game: &mut PostFlopGame,
+    whole: &PostFlopGame,
+    index: usize,
+    history: &mut Vec<usize>,
+) {
+    let mut node = whole.node_arena[index].lock();
+    if node.is_terminal() || node.amount == whole.tree_config.effective_stack {
+        return;
+    }
+    if !node.is_chance() {
+        game.apply_history(history);
+        node.strategy_mut().copy_from_slice(&game.strategy());
+    }
+    for action in 0..node.num_actions() {
+        let child = index + node.children_offset as usize + action;
+        history.push(match whole.node_arena[child].lock().prev_action {
+            Action::Chance(card) => card as usize,
+            _ => action,
+        });
+        copy_strategy(game, whole, child, history);
+        history.pop();
+    }
+}
+
+#[test]
+fn almost_equal_locks_of_merged_suits() {
+    let new = || {
+        let mut game = game_with_merged_suits("QhJh2c2h");
+        assert!(game.merges_isomorphic_cards());
+        game.allocate_memory(false);
+        game
+    };
+    let mut game = new();
+    let asymmetry = |game: &PostFlopGame, lock: &[f32]| {
+        let merged = game.merged_suits.as_ref().unwrap();
+        merged.asymmetry(game, &game.node_arena[0].lock(), lock)
+    };
+    // The noise of a rounding goes away, and a real difference or an equal lock stays as it is.
+    for (noise, evened) in [(9e-4, true), (0.0, false), (0.02, false)] {
+        let given = lock_root(&mut game, noise);
+        let kept = game.current_locking_strategy().unwrap();
+        assert_eq!(asymmetry(&game, &given) > 0.0, noise > 0.0);
+        if evened {
+            assert_eq!(asymmetry(&game, &kept), 0.0);
+        } else {
+            let (mut normalized, hands) = (given.clone(), game.num_private_hands(0));
+            interpreter::normalize_locking(&mut normalized, given.len() / hands, hands);
+            assert!(kept == normalized, "noise {noise}");
+        }
+        let worst = given.iter().zip(&kept).map(|(x, y)| (x - y).abs());
+        assert!(worst.fold(0.0, f32::max) < 9e-4);
+    }
+
+    // Without that, this solve tells 5e-4 less than what it loses, and the gap grows.
+    let mut game = new();
+    lock_root(&mut game, 9e-4);
+    let told = solve(&mut game, 1000, 0.0, false);
+    let real = real_exploitability(&mut game, 9e-4);
+    assert!((told - real).abs() < 2e-4, "{told} {real}");
+}
+
+#[test]
+fn almost_equal_locks_of_three_merged_suits() {
+    let mut game = game_with_merged_suits("QhJh2h9h");
+    game.allocate_memory(false);
+    let hands = game.num_private_hands(0);
+    let kings = ["AcKc", "AdKd", "AsKs"].map(|name| {
+        let cards = game.private_cards(0).iter();
+        let mut names = cards.map(|&hand| holes_to_strings(&[hand]).unwrap().remove(0));
+        names.position(|n| n == name).unwrap()
+    });
+    // The outcome depends on how far apart the locks are, whichever hand has each one.
+    for middle in 0..3 {
+        for (step, evened) in [(4e-4, true), (9e-4, false)] {
+            let even = [vec![0.5; 2 * hands], vec![0.0; hands]].concat();
+            let mut given = even.clone();
+            for (i, change) in [(middle + 1, step), (middle + 2, -step)] {
+                given[kings[i % 3]] += change;
+                given[hands + kings[i % 3]] -= change;
+            }
+            game.lock_current_strategy(&given);
+            let kept = game.current_locking_strategy().unwrap();
+            let expected = if evened { &even } else { &given };
+            let worst = expected.iter().zip(&kept).map(|(x, y)| (x - y).abs());
+            assert!(worst.fold(0.0, f32::max) < 1e-6, "{middle} {step}");
+        }
+    }
+    // Two neighbors with three decimals, whose difference can round to more than 0.001.
+    for thousandths in 1..998 {
+        let bets = [thousandths, thousandths + 1].map(|x| x as f32 / 1000.0);
+        let mut given = [vec![1.0 - bets[0]; hands], vec![bets[0]; hands]].concat();
+        given.resize(3 * hands, 0.0);
+        given[kings[1]] = 1.0 - bets[1];
+        given[hands + kings[1]] = bets[1];
+        game.lock_current_strategy(&given);
+        let kept = game.current_locking_strategy().unwrap();
+        assert_eq!(kept[kings[0]], kept[kings[1]], "{bets:?}");
+    }
+}
+
+/// A file of a version that kept the locks as they came.
+#[test]
+#[cfg(feature = "bincode")]
+fn almost_equal_locks_of_a_file() {
+    let mut game = game_with_merged_suits("QhJh2c2h");
+    game.allocate_memory(false);
+    let given = lock_root(&mut game, 9e-4);
+    let kept = game.current_locking_strategy().unwrap();
+    solve(&mut game, 2, 0.0, false);
+    game.locking_strategy.insert(0, given);
+    let mut file = Vec::new();
+    crate::save_data_into_std_write(&game, "", &mut file, None).unwrap();
+    let (mut loaded, _): (PostFlopGame, _) =
+        crate::load_data_from_std_read(&mut file.as_slice(), None).unwrap();
+    assert!(loaded.locking_strategy[&0] == kept);
+    let bytes = loaded.held_memory.bytes();
+    loaded.count_memory();
+    assert_eq!(loaded.held_memory.bytes(), bytes);
 }
 
 #[test]

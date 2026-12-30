@@ -4,6 +4,7 @@ use super::*;
 use crate::action_tree::*;
 use crate::bet_size::BetSizeOptions;
 use crate::card::*;
+use crate::game::tests::{game_with_merged_suits, lock_root, real_exploitability};
 use crate::interface::{Game, GameNode};
 use crate::solver::{solve_player, solve_with_result};
 use crate::utility::*;
@@ -393,17 +394,22 @@ fn flop_isomorphism() {
 }
 
 /// The rounding separates the hands that differ in merged suits, more in each iteration, so `step` has
-/// to even them out: here they begin far apart.
+/// to even them out: here they begin far apart. Also with locks that are almost the same for them.
 #[test]
 fn merged_suits_stay_together() {
-    for (board, compressed) in [
-        ("QhJh2h", false),
-        ("QhJh2h", true),
-        ("QhQd2c", false),
-        ("QhQd2c", true),
+    for (board, compressed, locked) in [
+        ("QhJh2h", false, false),
+        ("QhJh2h", true, false),
+        ("QhQd2c", false, false),
+        ("QhQd2c", true, false),
+        ("QhJh2h", false, true),
+        ("QhJh2h", true, true),
     ] {
         let mut game = game(&Spot { board, ..FLOP });
         game.allocate_memory(compressed);
+        if locked {
+            lock_root(&mut game, 9e-4);
+        }
         fill_with_random_strategies(&game);
         let mut solver = GpuSolver::new(&game, &config()).unwrap();
         solver.load_state(&game).unwrap();
@@ -442,6 +448,37 @@ fn merged_suits_stay_together() {
             exploitability,
             exploitability * 1e-3,
             "exploitability of what is stored",
+        );
+    }
+}
+
+#[test]
+fn tells_what_the_strategy_really_loses() {
+    let mut game = game_with_merged_suits("QhJh2c2h");
+    game.allocate_memory(false);
+    lock_root(&mut game, 9e-4);
+    let solved = solve_with_result_gpu(&mut game, 1000, 0.0, false, &config()).unwrap();
+    let real = real_exploitability(&mut game, 9e-4);
+    close(real, solved.exploitability, 2e-4, "exploitability");
+
+    // It goes on from a game whose merged hands do not play the same, between two iterations that
+    // even them out.
+    for compressed in [false, true] {
+        let mut game = game_with_merged_suits("QhJh2c2h");
+        game.allocate_memory(compressed);
+        lock_root(&mut game, 0.3);
+        (0..20).for_each(|t| crate::solver::solve_step(&game, t));
+        game.unlock_current_strategy();
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        solver.load_state(&game).unwrap();
+        (20..24).for_each(|t| solver.step(t).unwrap());
+        let told = solver.exploitability().unwrap();
+        solver.write_back(&mut game, false).unwrap();
+        close(
+            compute_exploitability(&game),
+            told,
+            1e-3,
+            "after load_state",
         );
     }
 }
@@ -696,7 +733,8 @@ fn locks_by_suit() {
     check_games(games, &config());
 }
 
-/// Locks every node of `player` in `to`, down to boards of `cards` cards, to its strategy in `from`.
+/// Locks every node of `player` in `to`, down to boards of `cards` cards, to its strategy in `from`,
+/// which must be exactly the same for the hands that differ in merged suits.
 fn lock_to(
     [from, to]: [&mut PostFlopGame; 2],
     player: usize,
@@ -708,7 +746,11 @@ fn lock_to(
         return;
     }
     if !from.is_chance_node() && from.current_player() == player {
-        to.lock_strategy_at(history, from.strategy());
+        let (index, strategy) = (from.node_history.last().unwrap_or(&0), from.strategy());
+        let merged = from.merged_suits.as_ref().unwrap();
+        let asymmetry = merged.asymmetry(from, &from.node_arena[*index].lock(), &strategy);
+        assert_eq!(asymmetry, 0.0, "{history:?}");
+        to.lock_strategy_at(history, strategy);
     }
     for action in next_steps(from) {
         history.push(action);
@@ -755,8 +797,6 @@ fn locks_from_a_solve() {
             to.allocate_memory(true);
             lock_to([&mut from, &mut to], player, cards, &mut Vec::new());
             assert!(to.locking_strategy.len() > 1);
-            let merged = locks::MergedSuits::of(&to).unwrap();
-            assert_eq!(merged.asymmetry(&to), 0.0, "{}", spot.board);
             GpuSolver::new(&to, &config()).unwrap();
         }
     }

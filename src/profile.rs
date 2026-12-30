@@ -828,6 +828,9 @@ pub struct ProfileEvaluation {
 /// Locks also bind the best response of the locked player, so each best response is computed
 /// with only the opponent locked; the profile EV with both locked. Leaves the game allocated
 /// with both players locked: the caller may [`finalize`] it and read per-hand EVs.
+///
+/// If the game merges suits, it changes the locks that are almost equal for them, by up to 0.001, as
+/// [`PostFlopGame::lock_current_strategy`] tells. A game that merges none measures `source` as it is.
 pub fn evaluate_source(
     game: &mut PostFlopGame,
     source: &dyn StrategySource,

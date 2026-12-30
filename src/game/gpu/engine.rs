@@ -3,7 +3,6 @@
 use super::abi::*;
 use super::commit::Commit;
 use super::device::*;
-use super::locks::{MergedSuits, MERGED_SUITS_TOLERANCE};
 use super::plan::*;
 use super::river::{groups_fit, programs, Place, Program};
 use super::tables::StreetBoards;
@@ -100,7 +99,7 @@ pub struct GpuSolver {
     pub(super) shape: Shape,
     pub(super) locks_fingerprint: u64,
     pub(super) merged: Option<MergedSuits>,
-    /// [`MergedSuits::first_hands`] of each street and player, empty if no suits are merged.
+    /// [`locks::first_hands`] of each street and player, empty if no suits are merged.
     pub(super) first_hands: Vec<[Buffer; 2]>,
     profile: std::sync::Mutex<Option<Profile>>,
     _commit: Commit,
@@ -247,14 +246,14 @@ impl Layout {
             }
         }
 
-        let merged = MergedSuits::of(game);
-        let asymmetry = merged.as_ref().map_or(0.0, |merged| merged.asymmetry(game));
-        let merged = merged.filter(|merged| asymmetry == 0.0 && !merged.is_empty());
+        let merged = game.merged_suits.as_ref();
+        let uneven = merged.is_some_and(|merged| locks::split_merged_suits(merged, game));
+        let merged = merged.filter(|_| !uneven).cloned();
 
         // Equity tables, if somebody can be all-in before the river.
         let mut equity = [0; 2];
         if river > 0 && !passes[0][river].runs.is_empty() {
-            if asymmetry > MERGED_SUITS_TOLERANCE {
+            if uneven {
                 return Err(GpuError::Unsupported(
                     "locks that are not the same for the suits that the game merges".into(),
                 ));
@@ -385,7 +384,7 @@ impl GpuSolver {
             lock_values.push(values);
             lock_rows.push(rows);
             let first = |player| match &merged {
-                Some(merged) => d.upload_new(&merged.first_hands(game, street, player)),
+                Some(merged) => d.upload_new(&locks::first_hands(merged, game, street, player)),
                 None => Ok(Buffer::empty()),
             };
             first_hands.push([first(0)?, first(1)?]);

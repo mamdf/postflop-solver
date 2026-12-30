@@ -4,6 +4,7 @@ mod evaluation;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 mod interpreter;
+mod merged_suits;
 mod node;
 
 #[cfg(feature = "bincode")]
@@ -18,6 +19,7 @@ use crate::action_tree::*;
 use crate::card::*;
 use crate::memory::Held;
 use crate::mutex_like::*;
+use merged_suits::MergedSuits;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "bincode")]
@@ -76,6 +78,7 @@ pub struct PostFlopGame {
     isomorphism_ref_river: Vec<Vec<u8>>,
     isomorphism_card_river: [Vec<Card>; 4],
     isomorphism_swap_river: [[SwapList; 4]; 4],
+    merged_suits: Option<MergedSuits>,
 
     // bunching effect
     bunching_num_dead_cards: usize,
