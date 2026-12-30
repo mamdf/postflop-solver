@@ -759,8 +759,11 @@ impl PostFlopGame {
     }
 
     /// Stores the lock of a node, and counts its memory.
-    pub(super) fn keep_lock(&mut self, index: usize, strategy: Vec<f32>) {
+    pub(super) fn keep_lock(&mut self, index: usize, mut strategy: Vec<f32>) {
         self.drop_lock(index);
+        if let Some(merged) = &self.merged_suits {
+            merged.even_out(self, &self.node_arena[index].lock(), &mut strategy);
+        }
         let bytes = self.held_memory.bytes() + vec_memory_usage(&strategy);
         self.held_memory.set(bytes);
         self.locking_strategy.insert(index, strategy);
@@ -951,6 +954,7 @@ impl PostFlopGame {
         ) = self
             .card_config
             .isomorphism(&self.private_cards, !self.isomorphism_disabled);
+        self.merged_suits = MergedSuits::of(self);
     }
 
     /// Initializes the root node of game tree.
@@ -1304,7 +1308,7 @@ impl PostFlopGame {
     /// Computes the memory usage of this struct.
     #[inline]
     fn memory_usage_internal(&self) -> u64 {
-        // untracked: tree_config, action_root
+        // untracked: tree_config, action_root, merged_suits
 
         let mut memory_usage = mem::size_of::<Self>() as u64;
 

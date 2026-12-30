@@ -134,7 +134,8 @@ with compression, on two machines:
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river
   (`remove_lines`), and, when somebody can be all-in before the river, locks that play the suits
   merged by isomorphism in different ways. They give an error and leave the game ready for the CPU.
-  `with_config_isomorphism(.., false)` merges no suits, so then the GPU takes such locks.
+  But the CPU does not solve such locks well either, and it does not tell: build the game with
+  `with_config_isomorphism(.., false)`, which merges no suits and works on both.
 - Measure your GPU: `cargo run --release --features gpu --example gpu_bench`. Compare the results
   with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`.
 - The kernels are compiled already (`gpu/kernels.fatbin`): machine code for Blackwell, and for older

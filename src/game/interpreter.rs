@@ -1035,6 +1035,13 @@ impl PostFlopGame {
     /// - If the `i * #(private hands) + j`-th element of the `strategy` is not positive for all
     ///   `i`, the `j`-th private hand will not be locked. That is, the solver can adjust the
     ///   strategy of the `j`-th private hand.
+    /// - A game that merges the cards of equivalent suits needs the same lock for the hands that
+    ///   differ only in those suits. If a node locks them to frequencies that differ by up to 0.001,
+    ///   they all get the mean. If they differ more, they are kept, but then the strategies are
+    ///   wrong and the exploitability does not tell it: for such locks, build the game with
+    ///   [`with_config_isomorphism`]`(.., false)`.
+    ///
+    /// [`with_config_isomorphism`]: #method.with_config_isomorphism
     ///
     /// This method must be called after allocating memory and before solving the game.
     /// Panics if the memory is not yet allocated or the game is already solved.
@@ -1549,7 +1556,7 @@ impl PostFlopGame {
 
 /// Turns `strategy` (`#(actions) * #(private hands)`, action-major) into its locking table entry:
 /// a hand with positive mass is normalized to sum 1, any other hand becomes `-1.0` (unlocked).
-fn normalize_locking(strategy: &mut [f32], num_actions: usize, num_hands: usize) {
+pub(super) fn normalize_locking(strategy: &mut [f32], num_actions: usize, num_hands: usize) {
     if strategy.len() != num_actions * num_hands {
         panic!("Invalid strategy length");
     }
