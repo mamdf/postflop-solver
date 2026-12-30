@@ -1,4 +1,4 @@
-//! The kernels, compiled for the CPU, against the CPU solver.
+//! The kernels against the CPU solver. They run on the CPU, or on the GPU with `PFS_TEST_GPU=1`.
 
 use super::*;
 use crate::action_tree::*;
@@ -80,9 +80,9 @@ fn game(spot: &Spot) -> PostFlopGame {
     game
 }
 
-fn host() -> GpuConfig {
+fn config() -> GpuConfig {
     GpuConfig {
-        host: true,
+        host: std::env::var_os("PFS_TEST_GPU").is_none(),
         ..Default::default()
     }
 }
@@ -198,7 +198,7 @@ fn check_with(
 
 fn check(spot: Spot) {
     for compressed in [false, true] {
-        check_with(&spot, compressed, &host(), |_| {});
+        check_with(&spot, compressed, &config(), |_| {});
     }
 }
 
@@ -296,7 +296,7 @@ fn icm() {
 fn one_block_per_turn_board() {
     let config = GpuConfig {
         river_blocks: 1,
-        ..host()
+        ..config()
     };
     check_with(&FLOP, true, &config, |_| {});
     check_with(
@@ -346,7 +346,7 @@ fn locked_nodes() {
     };
     for compressed in [false, true] {
         for board in ["QhJd2h7c4s", "QhJd2h7c", "QhJd2c7s"] {
-            check_with(&Spot { board, ..SPOT }, compressed, &host(), lock);
+            check_with(&Spot { board, ..SPOT }, compressed, &config(), lock);
         }
     }
 }
@@ -363,7 +363,7 @@ fn converges_like_the_cpu() {
         cpu.allocate_memory(compressed);
         gpu.allocate_memory(compressed);
         let a = solve_with_result(&mut cpu, 60, 0.0, false);
-        let b = solve_with_result_gpu(&mut gpu, 60, 0.0, false, &host()).unwrap();
+        let b = solve_with_result_gpu(&mut gpu, 60, 0.0, false, &config()).unwrap();
         assert_eq!(a.num_iterations, b.num_iterations);
         // 16-bit runs drift apart from rounding, to either side.
         if !compressed {
@@ -400,10 +400,10 @@ fn refuses_what_does_not_fit() {
         ..SPOT
     });
     game.allocate_memory(true);
-    let needed = vram_required(&game, &host()).unwrap();
+    let needed = vram_required(&game, &config()).unwrap();
     let limited = |max| GpuConfig {
         max_vram: Some(max),
-        ..host()
+        ..config()
     };
     assert!(GpuSolver::new(&game, &limited(needed)).is_ok());
     let result = solve_with_result_gpu(&mut game, 10, 0.0, false, &limited(100_000));
@@ -420,5 +420,5 @@ fn refuses_trees_that_differ_between_boards() {
     let mut game = game(&FLOP);
     game.remove_lines(&[]).unwrap();
     game.allocate_memory(true);
-    assert!(GpuSolver::new(&game, &host()).is_ok());
+    assert!(GpuSolver::new(&game, &config()).is_ok());
 }
