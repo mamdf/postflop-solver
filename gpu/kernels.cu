@@ -35,8 +35,12 @@ struct Shared {
 FN u32 lo16(u32 x) { return x & 0xffff; }
 FN u32 hi16(u32 x) { return x >> 16; }
 
+// Where the opponent never goes, every value must be exactly zero: the traverser's strategy is then
+// uniform, as on the CPU, and not the best answer to a rounding error.
+#define NO_REACH 1e-20f
+
 // Units of the fixed-point reach: the sum of the vector becomes 2^31.
-FN float fixed_scale(float sum) { return 2147483648.f * (1.f / fmaxf_(sum, 1e-28f)); }
+FN float fixed_scale(float sum) { return 2147483648.f * (1.f / fmaxf_(sum, NO_REACH)); }
 FN u32 to_fixed(float v, float k) { return trunc_u(fma_(v, k, 0.5f)); }
 
 // A node on one board.
@@ -160,9 +164,14 @@ struct Row<F32, 0> {
     METHOD void put(u32 h, u32 a, const Pair<F32>& x) { at[h * na + a] = x; }
 };
 
-// Weight of an action from its regret or strategy sum. The floor is lost next to any other weight,
-// and makes the strategy uniform when they are all zero.
-FN float weight(float x) { return fmaxf_(x, 1e-20f); }
+// Weight of an action from its regret or strategy sum. The floor, the least normal number, makes the
+// strategy uniform when they are all zero. Next to any other weight it gives a reach below
+// `NO_REACH`, which counts as zero.
+FN float weight(float x) { return fmaxf_(x, 1.2e-38f); }
+
+// The same for 32-bit regrets, which have no least step and need exact zeros: weight of an action
+// given the sum of `fmaxf_(x, 0.f)` over all of them.
+FN float weight32(float x, float sum) { return sum > 0.f ? fmaxf_(x, 0.f) : 1.f; }
 
 // Table rows of a thread's hands on one board. All but `cards` and `same` are for the river.
 struct Hands {
@@ -372,14 +381,19 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
                 row.load(AVG ? nd.strat : nd.regret, t, na);
                 const float unit = ends ? fixed_scale(sum[t] * n.so) : 0.f;
                 const f4 r = reach(t);
-                f4 each;
+                f4 each, sums;  // `sums` only for 32 bits
                 UNROLL_ALL
                 for (int k = 0; k < 4; k++) {
                     float den = 0.f;
                     UNROLL(N)
                     for (u32 a = 0; a < na; a++) {
                         const Pair<F32> x = row.get(k / 2, a);
-                        den += weight(AVG ? x.sum(k % 2) : x.regret(k % 2));
+                        const float w = AVG ? x.sum(k % 2) : x.regret(k % 2);
+                        den += F32 ? fmaxf_(w, 0.f) : weight(w);
+                    }
+                    if (F32) {
+                        sums.v[k] = den;
+                        if (den == 0.f) den = (float)na;
                     }
                     each.v[k] = r.v[k] * (1.f / den);
                 }
@@ -390,7 +404,7 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
                     UNROLL_ALL
                     for (int k = 0; k < 4; k++) {
                         const float w = AVG ? x[k / 2].sum(k % 2) : x[k / 2].regret(k % 2);
-                        q.v[k] = weight(w) * each.v[k];
+                        q.v[k] = (F32 ? weight32(w, sums.v[k]) : weight(w)) * each.v[k];
                     }
                     if (GENERAL && nd.lock) {
                         const f4 l = locked_action(nd, t, na, a);
@@ -545,7 +559,9 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
     auto regret = [&](u32 t, u32 k, float x, float y, const f4& l) {
         if (!F32 && locked && l.v[k] >= 0.f) return 0.f;
         if (GENERAL) return fma_(x, x > 0.f ? da[t] : db[t], y) - v[t].v[k];
-        return fma_(weight(x), da[t], fma_(x, db[t], y - v[t].v[k]));
+        // 16 bits lose the floor of `weight`, which is there already.
+        const float positive = F32 ? fmaxf_(x, 0.f) : weight(x);
+        return fma_(positive, da[t], fma_(x, db[t], y - v[t].v[k]));
     };
 
     PAR(t) {
@@ -564,23 +580,28 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
             UNROLL_ALL
             for (u32 h = 0; h < 2; h++) {
                 float den[2] = {0.f, 0.f}, inv[2] = {0.f, 0.f}, sum[2] = {0.f, 0.f};
-                auto weigh = [&](const Pair<F32>& x, u32 k) {
-                    return weight(MODE == M_SOLVE ? x.regret(k) : x.sum(k));
+                auto stored = [&](const Pair<F32>& x, u32 k) {
+                    return MODE == M_SOLVE ? x.regret(k) : x.sum(k);
                 };
                 // Probability of an action. A pure strategy is exactly 1 when `GENERAL`.
                 auto prob = [&](const Pair<F32>& x, u32 k, const f4& l) {
                     if (locked && l.v[2 * h + k] >= 0.f) return l.v[2 * h + k];
-                    const float q = weigh(x, k);
+                    if (F32 && den[k] == 0.f) return inv[k];
+                    const float w = stored(x, k), q = F32 ? fmaxf_(w, 0.f) : weight(w);
                     return GENERAL && q == den[k] ? 1.f : q * inv[k];
                 };
                 UNROLL(N)
                 for (u32 a = 0; a < na; a++) {
                     const Pair<F32> x = row[t].get(h, a);
                     UNROLL_ALL
-                    for (u32 k = 0; k < 2; k++) den[k] += weigh(x, k);
+                    for (u32 k = 0; k < 2; k++) {
+                        const float w = stored(x, k);
+                        den[k] += F32 ? fmaxf_(w, 0.f) : weight(w);
+                    }
                 }
                 UNROLL_ALL
-                for (u32 k = 0; k < 2; k++) inv[k] = 1.f / den[k];
+                for (u32 k = 0; k < 2; k++)
+                    inv[k] = 1.f / (F32 && den[k] == 0.f ? (float)na : den[k]);
                 UNROLL(N)
                 for (u32 a = 0; a < na; a++) {
                     const Pair<F32> x = row[t].get(h, a);
@@ -1022,7 +1043,8 @@ FN void runout(const Params& p, u32 block, u32 threads, u32* mem) {
             f4 x = zero_f4();
             if (slot != PFS_NONE && o < uso)
                 x = load_f4(ptr<float>(p.up_reach) + ((u64)slot * p.up_boards + pb) * uso + o);
-            for (u32 k = 0; k < 4; k++) reach[(o + k) * L + l] = x.v[k];
+            for (u32 k = 0; k < 4; k++)
+                reach[(o + k) * L + l] = x.v[k] > NO_REACH ? x.v[k] : 0.f;
         }
     }
     SYNC;

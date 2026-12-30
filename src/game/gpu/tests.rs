@@ -134,9 +134,6 @@ fn clear_blocked_hands(cpu: &mut [Vec<f32>; 2], gpu: &[Vec<f32>; 2], actions: us
 }
 
 /// Both solvers do each half iteration from the same state and must store the same.
-///
-/// Free runs are not comparable number by number: when two actions of a hand tie, rounding chooses
-/// the next strategy. See `converges_like_the_cpu`.
 fn check_with(
     spot: &Spot,
     compressed: bool,
@@ -365,15 +362,15 @@ fn converges_like_the_cpu() {
         let a = solve_with_result(&mut cpu, 60, 0.0, false);
         let b = solve_with_result_gpu(&mut gpu, 60, 0.0, false, &config()).unwrap();
         assert_eq!(a.num_iterations, b.num_iterations);
-        // 16-bit runs drift apart from rounding, to either side.
-        if !compressed {
-            close(
-                a.exploitability,
-                b.exploitability,
-                0.2 * a.exploitability,
-                "exploitability",
-            );
-        }
+        // The rounding to 16 bits is not the same, because the scales are not, and the runs drift
+        // apart to either side. With 32 bits they go together.
+        let tolerance = if compressed { 0.5 } else { 0.01 };
+        close(
+            a.exploitability,
+            b.exploitability,
+            tolerance * a.exploitability,
+            "exploitability",
+        );
         let target = cpu.exploitability_target_scale() * 1e-2;
         assert!(
             a.exploitability < target && b.exploitability < target,
