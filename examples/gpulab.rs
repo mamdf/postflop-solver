@@ -79,6 +79,14 @@ fn main() {
             let start = std::time::Instant::now();
             let (mut next, mut out, mut e, mut fine, mut checks) = (0, String::new(), 100.0f32, false, 0.0);
             let mut done = 0;
+            if std::env::var("PROFILE").is_ok() {
+                for t in 0..5 { s.step(t).unwrap(); }
+                let p = s.profile_step(5).unwrap();
+                let total: f64 = p.iter().map(|x| x.3).sum();
+                println!("total {:.3} ms", total * 1e3);
+                for (k, n, b, t) in p { println!("  {k:20} {n:4} launches {b:8} blocks {:.3} ms", t * 1e3); }
+                continue;
+            }
             for t in 0..most {
                 let stride = if fine { 1 } else if t < l.n1 { l.s1 } else { l.s2 };
                 STRIDE.store(stride, Relaxed);
