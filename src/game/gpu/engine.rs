@@ -95,8 +95,7 @@ pub struct GpuSolver {
     root_reach: [Buffer; 2],
     root_weights: [Vec<f32>; 2],
     vram_bytes: u64,
-    /// What the limit leaves.
-    pub(super) spare_vram: u64,
+    config: GpuConfig,
     pub(super) shape: Shape,
     pub(super) locks_fingerprint: u64,
     pub(super) merged: Option<MergedSuits>,
@@ -314,14 +313,14 @@ impl GpuSolver {
                 available: budget,
             });
         }
-        Self::with_layout(game, device, layout, budget)
+        Self::with_layout(game, device, layout, config)
     }
 
     fn with_layout(
         game: &PostFlopGame,
         device: Device,
         layout: Layout,
-        budget: u64,
+        config: &GpuConfig,
     ) -> Result<Self, GpuError> {
         let Layout {
             tree,
@@ -454,7 +453,7 @@ impl GpuSolver {
             root_reach,
             root_weights,
             vram_bytes: bytes,
-            spare_vram: budget - bytes,
+            config: config.clone(),
             shape: Shape::of(game),
             locks_fingerprint: locks::fingerprint(game),
             merged,
@@ -499,6 +498,13 @@ impl GpuSolver {
     /// Device memory that the solver holds, in bytes.
     pub fn vram_bytes(&self) -> u64 {
         self.vram_bytes
+    }
+
+    /// What it may still take now: others can have taken some since it was built.
+    pub(super) fn spare_vram(&self) -> Result<u64, GpuError> {
+        let max = self.config.max_vram.unwrap_or(u64::MAX);
+        let free = self.config.budget(&self.device)?;
+        Ok(free.min(max.saturating_sub(self.vram_bytes)))
     }
 
     /// One iteration, as [`solve_step`](crate::solve_step).

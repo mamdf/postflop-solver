@@ -118,7 +118,7 @@ pub fn gpu_info(config: &GpuConfig) -> Result<GpuInfo, GpuError> {
 }
 
 /// Keeps each GPU open for `idle` after the last solver on it goes away, for the whole process. The
-/// next solve then starts about 0.1 s sooner, and meanwhile the process holds some 200 MiB of its
+/// next solve then starts about 0.1 s sooner, and meanwhile the process holds some 130 MiB of its
 /// memory. By default it is closed at once.
 ///
 /// For a program that solves again and again, such as a server.

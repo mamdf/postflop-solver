@@ -20,6 +20,7 @@ struct Spot {
     flop_bets: &'static str,
     stack: i32,
     rake: f64,
+    rake_cap: f64,
     bubble: [f64; 2],
     icm: bool,
 }
@@ -35,6 +36,7 @@ const SPOT: Spot = Spot {
     river_bets: "60%,a",
     stack: 200,
     rake: 0.0,
+    rake_cap: 12.0,
     bubble: [1.0; 2],
     icm: false,
 };
@@ -62,7 +64,7 @@ fn game(spot: &Spot) -> PostFlopGame {
         starting_pot: 100,
         effective_stack: spot.stack,
         rake_rate: spot.rake,
-        rake_cap: if spot.rake > 0.0 { 12.0 } else { 0.0 },
+        rake_cap: spot.rake_cap,
         bubble_factor: spot.bubble,
         flop_bet_sizes: sizes(spot.flop_bets),
         turn_bet_sizes: sizes(spot.turn_bets),
@@ -338,6 +340,23 @@ fn rake() {
         ..SPOT
     });
     check(Spot { rake: 0.05, ..FLOP });
+}
+
+/// On the turn 2c the padding fills a chunk of 128 hands of its own, with values above the others.
+#[test]
+fn rake_of_ties() {
+    let twos = "A2,A4,A5,A6,A7,A8,A9,AT,AJ";
+    check(Spot {
+        ranges: [twos; 2],
+        board: "2s2h2d",
+        flop_bets: "",
+        turn_bets: "a",
+        river_bets: "",
+        stack: 1000,
+        rake: 0.1,
+        rake_cap: f64::INFINITY,
+        ..SPOT
+    });
 }
 
 #[test]
@@ -822,4 +841,23 @@ fn refuses_a_game_without_its_river() {
     let (game, _): (PostFlopGame, _) = load_data_from_std_read(&mut &file[..], None).unwrap();
     let result = vram_required(&game, &config());
     assert!(matches!(result, Err(GpuError::Unsupported(_))));
+}
+
+/// A thread of rayon that waits for a copy takes another of these solves meanwhile.
+#[test]
+#[cfg(feature = "rayon")]
+fn solves_queued_on_rayon() {
+    rayon::scope(|scope| {
+        for _ in 0..24 {
+            scope.spawn(|_| {
+                let mut game = game(&Spot {
+                    board: "QhJd2h7c",
+                    ..SPOT
+                });
+                game.allocate_memory(true);
+                solve_with_result_gpu(&mut game, 2, 0.0, false, &config()).unwrap();
+                assert!(game.is_solved());
+            });
+        }
+    });
 }

@@ -5,9 +5,10 @@ use super::abi::*;
 use super::device::Launch;
 use super::GpuError;
 use libloading::Library;
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 type CuResult = c_int;
@@ -98,7 +99,8 @@ pub(super) struct Cuda {
     banks: Mutex<Vec<Bank>>,
     name: String,
     max_shared: usize,
-    staging: Mutex<*mut c_void>,
+    /// The bounce buffers that nobody uses now.
+    staging: Mutex<Vec<*mut c_void>>,
     /// If a call failed.
     failed: AtomicBool,
 }
@@ -115,6 +117,8 @@ struct Bank {
 pub(super) const BANKS: usize = 2;
 
 static IDLE: Mutex<Idle<Cuda>> = Mutex::new(Idle::new());
+/// The time of `IDLE` is another one.
+static NEW_TIME: Condvar = Condvar::new();
 
 /// What stays open for a while without a user.
 struct Idle<T> {
@@ -135,25 +139,51 @@ impl<T> Idle<T> {
     }
 
     fn hold(&mut self, item: &Arc<T>, now: Instant) {
-        if !self.time.is_zero() && !self.held.iter().any(|(held, _)| Arc::ptr_eq(held, item)) {
-            self.held.push((item.clone(), now));
+        if self.time.is_zero() {
+            return;
+        }
+        match self.held.iter_mut().find(|(x, _)| Arc::ptr_eq(x, item)) {
+            Some((_, last)) => *last = now,
+            None => self.held.push((item.clone(), now)),
         }
     }
 
-    /// Gives back those that `broken` rejects and those that nobody used for the whole time.
-    fn take_old(&mut self, now: Instant, broken: impl Fn(&T) -> bool) -> Vec<Arc<T>> {
-        let mut old = Vec::new();
-        for (item, mut last) in std::mem::take(&mut self.held) {
-            if Arc::strong_count(&item) > 1 {
-                last = now;
-            }
-            if broken(&item) || now.duration_since(last) >= self.time {
-                old.push(item);
-            } else {
-                self.held.push((item, last));
+    /// Gives back those that `f` chooses, by the last time that somebody had them.
+    fn take(&mut self, f: impl Fn(&T, Instant) -> bool) -> Vec<Arc<T>> {
+        let held = std::mem::take(&mut self.held).into_iter();
+        let (taken, held) = held.partition(|(item, last)| f(item, *last));
+        self.held = held;
+        let taken: Vec<_> = taken;
+        taken.into_iter().map(|(item, _)| item).collect()
+    }
+
+    /// Gives back those that nobody used for the whole time.
+    fn take_old(&mut self, now: Instant) -> Vec<Arc<T>> {
+        for (item, last) in &mut self.held {
+            if Arc::strong_count(item) > 1 {
+                *last = now;
             }
         }
-        old
+        let time = self.time;
+        self.take(|_, last| now.duration_since(last) >= time)
+    }
+}
+
+/// A bounce buffer for as long as somebody needs it. It is not a lock: whoever waits for the threads
+/// of rayon may take another solve of the same GPU meanwhile.
+struct Staging<'a> {
+    cuda: &'a Cuda,
+    at: *mut c_void,
+    /// If the GPU may still write to it.
+    busy: Cell<bool>,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        if self.busy.get() {
+            let _ = self.cuda.sync();
+        }
+        lock(&self.cuda.staging).push(self.at);
     }
 }
 
@@ -165,10 +195,12 @@ fn keep_open(cuda: &Arc<Cuda>) {
     }
     // Without the thread it stays open.
     let watch = std::thread::Builder::new().spawn(|| loop {
-        let time = lock(&IDLE).time;
-        std::thread::sleep((time / 8).max(Duration::from_millis(10)));
-        let mut idle = lock(&IDLE);
-        let old = idle.take_old(Instant::now(), |cuda| cuda.failed.load(Relaxed));
+        let idle = lock(&IDLE);
+        let wait = (idle.time / 8).max(Duration::from_millis(10));
+        let woken = NEW_TIME.wait_timeout(idle, wait);
+        let (mut idle, _) = woken.unwrap_or_else(|e| e.into_inner());
+        let mut old = idle.take_old(Instant::now());
+        old.extend(idle.take(|cuda, _| cuda.failed.load(Relaxed)));
         idle.watched = !idle.held.is_empty();
         let watched = idle.watched;
         // Closing takes a while.
@@ -194,7 +226,9 @@ impl Cuda {
     pub fn get(ordinal: usize) -> Result<Arc<Self>, GpuError> {
         static OPEN: Mutex<Vec<(usize, Weak<Cuda>)>> = Mutex::new(Vec::new());
         let mut open = lock(&OPEN);
-        // After an error of the device, a context only gives errors.
+        // After an error of the device, a context only gives errors and keeps its memory.
+        let failed = lock(&IDLE).take(|cuda, _| cuda.failed.load(Relaxed));
+        drop(failed);
         open.retain(|(_, cuda)| cuda.upgrade().is_some_and(|x| !x.failed.load(Relaxed)));
         let found = open.iter().find(|(o, _)| *o == ordinal);
         let cuda = match found.and_then(|x| x.1.upgrade()) {
@@ -209,8 +243,9 @@ impl Cuda {
         Ok(cuda)
     }
 
-    pub fn set_idle_time(idle: Duration) {
-        lock(&IDLE).time = idle;
+    pub fn set_idle_time(time: Duration) {
+        lock(&IDLE).time = time;
+        NEW_TIME.notify_all();
     }
 
     fn new(ordinal: usize) -> Result<Self, GpuError> {
@@ -259,19 +294,15 @@ impl Cuda {
                 banks: Mutex::new(Vec::new()),
                 name,
                 max_shared: max_shared as usize,
-                staging: Mutex::new(std::ptr::null_mut()),
+                staging: Mutex::new(Vec::new()),
                 failed: AtomicBool::new(false),
             };
             for _ in 0..BANKS {
                 let bank = cuda.load_kernels()?;
                 cuda.banks.get_mut().unwrap().push(bank);
             }
-            let mut staging = std::ptr::null_mut();
-            cuda.check(
-                "cuMemAllocHost",
-                (cuda.api.mem_host_alloc)(&mut staging, STAGING),
-            )?;
-            cuda.staging = Mutex::new(staging);
+            // It is needed soon.
+            cuda.staging()?;
             Ok(cuda)
         }
     }
@@ -392,14 +423,30 @@ impl Cuda {
         self.check("cuMemsetD8", unsafe { (self.api.memset)(ptr, 0, bytes) })
     }
 
+    fn staging(&self) -> Result<Staging<'_>, GpuError> {
+        let free = lock(&self.staging).pop();
+        let mut at = free.unwrap_or(std::ptr::null_mut());
+        if at.is_null() {
+            self.bind()?;
+            self.check("cuMemAllocHost", unsafe {
+                (self.api.mem_host_alloc)(&mut at, STAGING)
+            })?;
+        }
+        Ok(Staging {
+            cuda: self,
+            at,
+            busy: Cell::new(false),
+        })
+    }
+
     pub fn upload(&self, dst: u64, src: *const c_void, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
-        let staging = lock(&self.staging);
+        let staging = self.staging()?;
         for at in (0..bytes).step_by(STAGING) {
             let n = STAGING.min(bytes - at);
             unsafe {
-                std::ptr::copy_nonoverlapping((src as *const u8).add(at), *staging as *mut u8, n);
-                let code = (self.api.copy_htod)(dst + at as u64, *staging, n);
+                std::ptr::copy_nonoverlapping((src as *const u8).add(at), staging.at as *mut u8, n);
+                let code = (self.api.copy_htod)(dst + at as u64, staging.at, n);
                 self.check("cuMemcpyHtoD", code)?;
             }
         }
@@ -408,13 +455,13 @@ impl Cuda {
 
     pub fn download(&self, dst: *mut c_void, src: u64, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
-        let staging = lock(&self.staging);
+        let staging = self.staging()?;
         for at in (0..bytes).step_by(STAGING) {
             let n = STAGING.min(bytes - at);
             unsafe {
-                let code = (self.api.copy_dtoh)(*staging, src + at as u64, n);
+                let code = (self.api.copy_dtoh)(staging.at, src + at as u64, n);
                 self.check("cuMemcpyDtoH", code)?;
-                std::ptr::copy_nonoverlapping(*staging as *const u8, (dst as *mut u8).add(at), n);
+                std::ptr::copy_nonoverlapping(staging.at as *const u8, (dst as *mut u8).add(at), n);
             }
         }
         Ok(())
@@ -428,16 +475,17 @@ impl Cuda {
         mut f: impl FnMut(P, *const c_void, usize) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         self.bind()?;
-        let staging = lock(&self.staging);
+        let staging = self.staging()?;
         let mut half = 0;
         let mut start = || {
             let Some(((src, bytes), with)) = parts.next() else {
                 return Ok(None);
             };
             assert!(bytes <= STAGING / 2);
-            let to = unsafe { (*staging as *mut u8).add(half * STAGING / 2) } as *mut c_void;
+            let to = unsafe { (staging.at as *mut u8).add(half * STAGING / 2) } as *mut c_void;
             half ^= 1;
             let null = std::ptr::null_mut();
+            staging.busy.set(true);
             let code = unsafe { (self.api.copy_dtoh_async)(to, src, bytes, null) };
             self.check("cuMemcpyDtoHAsync", code)?;
             Ok(Some((with, to, bytes)))
@@ -445,13 +493,9 @@ impl Cuda {
         let mut next = start()?;
         while let Some((with, data, bytes)) = next {
             self.sync()?;
+            staging.busy.set(false);
             next = start()?;
-            let done = f(with, data, bytes);
-            if done.is_err() {
-                // The buffer is for other copies from now on.
-                self.sync()?;
-            }
-            done?;
+            f(with, data, bytes)?;
         }
         Ok(())
     }
@@ -503,11 +547,11 @@ impl Cuda {
 
 impl Drop for Cuda {
     fn drop(&mut self) {
-        let staging = *self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
         if self.bind().is_ok() {
+            let staging = self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
             unsafe {
-                if !staging.is_null() {
-                    (self.api.mem_host_free)(staging);
+                for buffer in staging.drain(..) {
+                    (self.api.mem_host_free)(buffer);
                 }
                 (self.api.ctx_destroy)(self.context);
             }
@@ -544,14 +588,18 @@ mod tests {
         idle.hold(&Arc::new("broken"), start);
         assert_eq!(idle.held.len(), 3);
 
+        let broken = idle.take(|&x, _| x == "broken");
+        assert_eq!(broken, [Arc::new("broken")]);
         let mut take = |seconds| {
-            let old = idle.take_old(after(seconds), |&x| x == "broken");
+            let old = idle.take_old(after(seconds));
             old.iter().map(|x| **x).collect::<Vec<_>>()
         };
-        assert_eq!(take(50), ["broken"]);
+        assert!(take(50).is_empty());
         assert_eq!(take(70), ["unused"]);
+        assert!(take(75).is_empty());
+        idle.hold(&used, after(100));
         drop(used);
-        assert!(take(129).is_empty());
-        assert_eq!(take(130), ["used"]);
+        let mut take = |seconds| idle.take_old(after(seconds)).len();
+        assert_eq!([take(159), take(160)], [0, 1]);
     }
 }

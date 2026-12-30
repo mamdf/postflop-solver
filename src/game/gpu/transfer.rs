@@ -22,6 +22,8 @@ struct Row<'a> {
     stride: usize,
     /// Hands of the player in the order of the device.
     order: &'a [u16],
+    /// Hands that the kernels go through: on the flop and turn, also the padding.
+    seen: usize,
 }
 
 impl Row<'_> {
@@ -38,11 +40,10 @@ impl Row<'_> {
         self.node.store as usize + self.board * self.len()
     }
 
-    /// The scales of its regrets, one per chunk of hands. Those of the chunks that the board leaves
-    /// empty are old.
-    fn scales<'s>(&self, scales: &'s [f32]) -> &'s [f32] {
+    /// The scales of the chunks of its first `hands`. Those that the kernels never see are old.
+    fn scales<'s>(&self, scales: &'s [f32], hands: usize) -> &'s [f32] {
         let first = self.node.scale as usize + self.board * chunks(self.stride);
-        &scales[first..][..chunks(self.order.len())]
+        &scales[first..][..chunks(hands)]
     }
 
     /// Writes `values` in the order of the CPU. `same`: as for [`merge`].
@@ -126,13 +127,22 @@ impl GpuSolver {
                 return None;
             };
             let (player, actions) = (*player, children.len());
-            Some((0..node.arena.len()).map(move |board| Row {
-                node,
-                player,
-                actions,
-                board,
-                stride: tables.stride[player],
-                order: tables.order_of(board, player),
+            Some((0..node.arena.len()).map(move |board| {
+                let stride = tables.stride[player];
+                let order = tables.order_of(board, player);
+                Row {
+                    node,
+                    player,
+                    actions,
+                    board,
+                    stride,
+                    order,
+                    seen: if tables.street == 2 {
+                        order.len()
+                    } else {
+                        stride
+                    },
+                }
             }))
         })
     }
@@ -280,7 +290,7 @@ impl GpuSolver {
         let tables = &self.streets[river].tables;
         let lines = self.passes[PLAYER_IP as usize][river].plan.programs.len();
         let bytes = 4 * lines * tables.boards.len() * tables.stride[PLAYER_IP as usize];
-        if bytes as u64 > self.spare_vram {
+        if bytes as u64 > self.spare_vram()? {
             return Ok(None);
         }
         match self.device.alloc(bytes) {
@@ -325,8 +335,12 @@ impl GpuSolver {
             let scales = self.scales()?;
             self.copy(game, &self.regret, |row, node, values, same| {
                 row.write(values, node.cfvalues_compressed_mut(), same);
-                // The largest is that of the whole row.
-                let scale = row.scales(&scales).iter().copied().fold(0.0, f32::max);
+                // The largest is that of the whole row, with the padding.
+                let scale = row
+                    .scales(&scales, row.seen)
+                    .iter()
+                    .copied()
+                    .fold(0.0, f32::max);
                 node.set_cfvalue_scale(scale);
             })
         } else {
@@ -341,7 +355,7 @@ impl GpuSolver {
             let scales = self.scales()?;
             self.copy(game, &self.regret, |row, node, values: &[i16], same| {
                 // The CPU has a single scale.
-                let scales = row.scales(&scales);
+                let scales = row.scales(&scales, row.order.len());
                 let whole = scales.iter().copied().fold(0.0, f32::max);
                 let chunks = values.chunks(CHUNK * row.actions).zip(scales);
                 let values = chunks.flat_map(|(chunk, &scale)| {
