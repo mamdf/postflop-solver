@@ -145,7 +145,8 @@ impl RunDesc {
 pub(super) struct BoardDesc {
     pub parent: u32,
     pub tab: u32,
-    pub n: [u32; 2],
+    pub n: [u16; 2],
+    pub cards: [u16; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]

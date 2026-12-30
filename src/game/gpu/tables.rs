@@ -141,7 +141,8 @@ pub(super) fn build_streets(game: &PostFlopGame) -> Vec<StreetBoards> {
             s.boards.push(BoardDesc {
                 parent: 0,
                 tab,
-                n: [0, 1].map(|p| s.order[tab as usize][p].len() as u32),
+                n: [0, 1].map(|p| s.order[tab as usize][p].len() as u16),
+                cards: [0, 1],
             });
         }
         s.num_tabs = s.order.len();
@@ -368,10 +369,15 @@ fn link_parent(
         let real = first..s.first_child[pb + 1];
         let refs = merged(turn).0.iter().map(|&i| first + i as u32);
         let row = &mut cards[pb * nc..(pb + 1) * nc];
-        for (cell, (c, child)) in row.iter_mut().zip(real.chain(refs).enumerate()) {
+        for (cell, (c, child)) in row.iter_mut().zip(real.clone().chain(refs).enumerate()) {
             *cell = (child, c);
         }
         row.sort_unstable();
+        for board in real {
+            let first = row.partition_point(|x| x.0 < board);
+            let end = row.partition_point(|x| x.0 <= board);
+            s.boards[board as usize].cards = [first as u16, end as u16];
+        }
     }
     s.back_board = cards.iter().map(|x| x.0).collect();
 

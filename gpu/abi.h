@@ -115,7 +115,9 @@ struct RunDesc {
 struct BoardDesc {
     u32 parent;  // board of the parent street
     u32 tab;     // row of the hand tables
-    u32 n[2];    // valid hands of each player
+    u16 n[2];    // valid hands of each player
+    // Cards of the chance node that lead here, in `back_board`: isomorphic ones share the board.
+    u16 card, card_end;
 };
 
 struct Params {

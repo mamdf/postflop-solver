@@ -361,17 +361,16 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
     with_actions(nd.na, [&](auto fixed) {
         constexpr u32 N = decltype(fixed)::value;
         const u32 na = N ? N : nd.na;
-        LV<float> part;
         if (ends) {
-            PAR(t) part[t] = t < n.so ? sum4(reach(t)) : 0.f;
-            block_sum(part, sum, reinterpret_cast<float*>(sh.tmp), threads);
+            PAR(t) sum[t] = t < n.so ? sum4(reach(t)) : 0.f;
+            block_max(sum, reinterpret_cast<float*>(sh.tmp), threads);
         }
         PAR(t) {
             fsum[t] = 0;
             if (t < n.so) {
                 Row<F32, N> row;
                 row.load(AVG ? nd.strat : nd.regret, t, na);
-                const float unit = ends ? fixed_scale(sum[t]) : 0.f;
+                const float unit = ends ? fixed_scale(sum[t] * n.so) : 0.f;
                 const f4 r = reach(t);
                 f4 each;
                 UNROLL_ALL
@@ -423,7 +422,7 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
     if (has_fold) {
         PAR(t) {
             if (t < n.sp) {
-                const Payoff pay(nd, sum[t]);
+                const Payoff pay(nd, sum[t] * n.so);
                 const u32 total = sh.cf[2 * PFS_ALL];
                 for (int k = 0; k < 4; k++)
                     v[t].v[k] = fold_value(sh, sh.s, hands[t], k, total, pay.fold);
@@ -435,7 +434,7 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
         showdown_scan(p, sh, tab, n, hands, threads);
         PAR(t) {
             if (t < n.sp) {
-                const Payoff pay(nd, sum[t]);
+                const Payoff pay(nd, sum[t] * n.so);
                 const u32 total = sh.x[p.so];
                 for (int k = 0; k < 4; k++) {
                     float sd, fd;
@@ -453,20 +452,17 @@ template <bool RIVER, class Reach>
 FN void own_terminals(const Params& p, const Node& nd, u32 tab, Used n, const Shared& sh,
                       LV<Hands>& hands, Reach reach, LV<f4>& sdv, LV<f4>& fdv, u32 threads) {
     const bool has_sd = RIVER && (nd.flags & NODE_SHOWDOWN), has_fold = nd.flags & NODE_FOLD;
-    LV<float> part, sum;
+    LV<float> sum;
     LV<u32> fsum;
     PAR(t) {
-        part[t] = 0.f;
-        if (t < n.so) {
-            part[t] = sum4(reach(t));
-        }
+        sum[t] = t < n.so ? sum4(reach(t)) : 0.f;
         if (!has_sd) clear_cards(sh, t, threads);
     }
-    block_sum(part, sum, reinterpret_cast<float*>(sh.tmp), threads);
+    block_max(sum, reinterpret_cast<float*>(sh.tmp), threads);
     PAR(t) {
         fsum[t] = 0;
         if (t < n.so) {
-            const float unit = fixed_scale(sum[t]);
+            const float unit = fixed_scale(sum[t] * n.so);
             const f4 r = reach(t);
             u4 f;
             for (int k = 0; k < 4; k++) f.v[k] = to_fixed(r.v[k], unit);
@@ -484,7 +480,7 @@ FN void own_terminals(const Params& p, const Node& nd, u32 tab, Used n, const Sh
         showdown_scan(p, sh, tab, n, hands, threads);
         PAR(t) {
             if (t < n.sp) {
-                const Payoff pay(nd, sum[t]);
+                const Payoff pay(nd, sum[t] * n.so);
                 const u32 total = sh.x[p.so];
                 for (int k = 0; k < 4; k++)
                     showdown_value(sh, hands[t], k, total, pay, has_fold, sdv[t].v[k],
@@ -494,7 +490,7 @@ FN void own_terminals(const Params& p, const Node& nd, u32 tab, Used n, const Sh
     } else {
         PAR(t) {
             if (t < n.sp) {
-                const Payoff pay(nd, sum[t]);
+                const Payoff pay(nd, sum[t] * n.so);
                 const u32 total = sh.cf[2 * PFS_ALL];
                 for (int k = 0; k < 4; k++)
                     fdv[t].v[k] = fold_value(sh, sh.x, hands[t], k, total, pay.fold);
@@ -829,7 +825,6 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
     const u32 from = first + piece * n_boards / p.n_parts;
     const u32 to = first + (piece + 1) * n_boards / p.n_parts;
     const u32 so = p.so, sp = p.sp, uso = p.up_so, usp = p.up_sp;
-    const u32* cards = ptr<u32>(p.back_board) + (u64)pb * p.n_cards;
     const Shared sh(p, mem);
     float* const xf = reinterpret_cast<float*>(sh.x);
     LV<Hands> hands;
@@ -847,9 +842,8 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
         return;
     }
 
-    u32 card = 0;
     for (u32 board = from; board < to; board++) {
-        while (cards[card] != board) card++;
+        touch_op<F32, MODE>(p, ops[lines[l0].op0], board, threads);
         const BoardDesc bd = ptr<BoardDesc>(p.boards)[board];
         const Used n = used_threads(bd, p.player);
         PAR(t) hands[t] = load_hands(p, bd.tab, true, n, t);
@@ -884,16 +878,14 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
             }
             SYNC;
             // Isomorphic cards share the board, each with its own order of the hands.
-            for (u32 j = card; j < p.n_cards; j++) {
-                if (cards[j] == PFS_NONE) continue;
-                if (cards[j] != board) break;
+            for (u32 j = bd.card; j < bd.card_end; j++) {
                 PAR(t) {
                     if (4 * t < usp) {
                         const u16* back = ptr<u16>(p.back) + ((u64)pb * p.n_cards + j) * usp;
                         const s4 i = load_s4(back + 4 * t);
                         float* const out = output(ln) + 4 * t;
                         f4 sum = zero_f4();
-                        if (board > from || j > card) sum = load_f4(out);
+                        if (board > from || j > bd.card) sum = load_f4(out);
                         for (int k = 0; k < 4; k++) sum.v[k] += word(xf, i.v[k]);
                         store_f4(out, sum);
                     }

@@ -86,25 +86,49 @@ FN u32 opaque(u32 x) {
 FN u32 bits(float a) { return __float_as_uint(a); }
 
 // Asks for a word of the video memory that will be read later, so that it is in the L2 cache by then.
-FN void touch(u64 address) { asm volatile("prefetch.global.L2 [%0];" :: "l"(address)); }
+#ifndef PFS_TOUCH
+#define PFS_TOUCH "L2"
+#endif
+FN void touch(u64 address) { asm volatile("prefetch.global." PFS_TOUCH " [%0];" :: "l"(address)); }
 
-// Sum over the block. `tmp` holds a word per warp and must be free from the previous `SYNC` to the
-// next one. Blocks have at most 16 warps, so each half of a warp can reduce over them.
-FN void block_sum(LV<float>& x, LV<float>& out, float* tmp, u32 threads) {
-    const u32 lane = threadIdx.x & 31, nw = threads >> 5;
-    float s = x.v;
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (nw > 1) {
-        if (lane == 0) tmp[threadIdx.x >> 5] = s;
-        __syncthreads();
-        s = (lane & 15) < nw ? tmp[lane & 15] : 0.f;
-        for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+// Sum and largest value over a warp.
+FN u32 reduce_add(u32 x) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, x);
+#else
+    for (int o = 16; o; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    return x;
+#endif
+}
+FN u32 reduce_max(u32 x) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, x);
+#else
+    for (int o = 16; o; o >>= 1) {
+        const u32 y = __shfl_xor_sync(0xffffffffu, x, o);
+        x = x > y ? x : y;
     }
-    out.v = s;
+    return x;
+#endif
+}
+
+// Largest value of each warp, for values that are not negative: their bits have the same order.
+FN void warp_max(LV<float>& x, u32) { x.v = __uint_as_float(reduce_max(__float_as_uint(x.v))); }
+
+// Largest value of the block, with the rule of `warp_max`. `tmp` holds a word per warp and must be
+// free from the previous `SYNC` to the next one.
+FN void block_max(LV<float>& x, float* tmp, u32 threads) {
+    const u32 lane = threadIdx.x & 31;
+    warp_max(x, threads);
+    if (threads <= 32) return;
+    if (lane == 0) tmp[threadIdx.x >> 5] = x.v;
+    __syncthreads();
+    x.v = lane < threads >> 5 ? tmp[lane] : 0.f;
+    warp_max(x, threads);
 }
 
 // Sums of `x` and of `y` over the previous threads of the block, exact modulo 2^32. `tmp` holds two
-// words per warp, with the rules of `block_sum`.
+// words per warp, with the rules of `block_max`.
 FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& y, LV<u32>& yout, u32* tmp, u32) {
     const u32 lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     u32 a = x.v, b = y.v;
@@ -115,27 +139,15 @@ FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& y, LV<u32>& yout, u32* t
     if (lane == 31) *reinterpret_cast<uint2*>(tmp + 2 * w) = make_uint2(a, b);
     __syncthreads();
     uint2 before = make_uint2(0, 0);
-    if ((lane & 15) < w) before = *reinterpret_cast<uint2*>(tmp + 2 * (lane & 15));
-    for (int o = 8; o; o >>= 1) {
-        before.x += __shfl_xor_sync(0xffffffffu, before.x, o);
-        before.y += __shfl_xor_sync(0xffffffffu, before.y, o);
-    }
-    xout.v = before.x + a - x.v;
-    yout.v = before.y + b - y.v;
+    if (lane < w) before = *reinterpret_cast<uint2*>(tmp + 2 * lane);
+    xout.v = reduce_add(before.x) + a - x.v;
+    yout.v = reduce_add(before.y) + b - y.v;
 }
 
 // Adds each thread's `x` to a shared word, with one access per warp.
 FN void block_add(LV<u32>& x, u32* out, u32) {
-    u32 s = x.v;
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const u32 s = reduce_add(x.v);
     if ((threadIdx.x & 31) == 0) atomicAdd(out, s);
-}
-
-// Largest value of each warp.
-FN void warp_max(LV<float>& x, u32) {
-    float s = x.v;
-    for (int o = 16; o; o >>= 1) s = fmaxf(s, __shfl_xor_sync(0xffffffffu, s, o));
-    x.v = s;
 }
 
 #else  // host
@@ -197,20 +209,10 @@ FN void block_add(LV<u32>& x, u32* out, u32 threads) {
     for (u32 t = 0; t < threads; t++) *out += x.v[t];
 }
 
-FN void block_sum(LV<float>& x, LV<float>& out, float*, u32 threads) {
-    // The order of the GPU version: lanes pairwise, then warps.
-    float all = 0.f;
-    for (u32 w = 0; w < threads; w += 32) {
-        float s[32];
-        for (int i = 0; i < 32; i++) s[i] = x.v[w + i];
-        for (int o = 16; o; o >>= 1) {
-            float n[32];
-            for (int i = 0; i < 32; i++) n[i] = s[i] + s[i ^ o];
-            memcpy(s, n, sizeof s);
-        }
-        all += s[0];
-    }
-    for (u32 t = 0; t < threads; t++) out.v[t] = all;
+FN void block_max(LV<float>& x, float*, u32 threads) {
+    float s = x.v[0];
+    for (u32 t = 1; t < threads; t++) s = fmaxf_(s, x.v[t]);
+    for (u32 t = 0; t < threads; t++) x.v[t] = s;
 }
 FN void block_scan2(LV<u32>& x, LV<u32>& xout, LV<u32>& y, LV<u32>& yout, u32*, u32 threads) {
     u32 run = 0, yrun = 0;
