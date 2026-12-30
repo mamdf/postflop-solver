@@ -70,6 +70,7 @@ pub struct GpuSolver {
     root_weights: [Vec<f32>; 2],
     chance: [f32; 3],
     vram_bytes: u64,
+    profile: std::cell::RefCell<Option<Profile>>,
 }
 
 /// The node lists and sizes of a game, before anything is allocated.
@@ -267,6 +268,7 @@ impl GpuSolver {
             // `chance_factor`: cards that neither player nor the board can hold
             chance: [0.0, 1.0 / 45.0, 1.0 / 44.0],
             vram_bytes: bytes,
+            profile: Default::default(),
             device,
         })
     }
@@ -366,7 +368,7 @@ impl GpuSolver {
 
             if let Some(up) = up {
                 (p.node0, p.n_nodes) = (tile.lines.0 as u32, (tile.lines.1 - tile.lines.0) as u32);
-                self.device.launch(&Launch {
+                self.launch(&Launch {
                     kernel: Kernel::ChanceFwd,
                     params: &p,
                     blocks: p.n_nodes as usize * boards,
@@ -379,7 +381,7 @@ impl GpuSolver {
             let mut level = |level: &Level, kernel: Kernel| {
                 p.node0 = level.first[tile.lines.0];
                 p.n_nodes = level.first[tile.lines.1] - p.node0;
-                self.device.launch(&Launch {
+                self.launch(&Launch {
                     kernel,
                     params: &p,
                     blocks: p.n_nodes as usize * boards,
@@ -400,7 +402,7 @@ impl GpuSolver {
 
             if let Some(up) = up {
                 (p.node0, p.n_nodes) = (tile.lines.0 as u32, (tile.lines.1 - tile.lines.0) as u32);
-                self.device.launch(&Launch {
+                self.launch(&Launch {
                     kernel: Kernel::ChanceBwd,
                     params: &p,
                     blocks: p.n_nodes as usize * p.n_pboards as usize,
@@ -410,6 +412,38 @@ impl GpuSolver {
             }
         }
         Ok(())
+    }
+
+    fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
+        let mut profile = self.profile.borrow_mut();
+        let Some(profile) = profile.as_mut() else {
+            return self.device.launch(launch);
+        };
+        self.device.sync()?;
+        let start = std::time::Instant::now();
+        self.device.launch(launch)?;
+        self.device.sync()?;
+        let entry = profile.entry(KERNELS[launch.kernel as usize]).or_default();
+        entry.0 += 1;
+        entry.1 += launch.blocks;
+        entry.2 += start.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Runs one iteration waiting for each launch. Gives the launches, blocks and seconds of
+    /// each kernel. Only for tuning: the waits make the iteration slower.
+    pub fn profile_step(
+        &mut self,
+        current_iteration: u32,
+    ) -> Result<Vec<(&'static str, usize, usize, f64)>, GpuError> {
+        *self.profile.get_mut() = Some(Profile::new());
+        let result = self.step(current_iteration);
+        let profile = self.profile.get_mut().take().unwrap_or_default();
+        result?;
+        Ok(profile
+            .into_iter()
+            .map(|(k, (n, b, s))| (k, n, b, s))
+            .collect())
     }
 
     fn kernels(&self, i: usize, mode: Mode) -> (Kernel, Kernel) {

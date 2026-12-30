@@ -3,7 +3,7 @@
 //! cargo run --release --features gpu --example gpu_bench -- [spot] [options]
 //!
 //! Options: --iterations N, --cpu N (iterations on the CPU, 0 skips it), --f32, --vram-gb X,
-//! --tile-mb X.
+//! --tile-mb X, --profile (time per kernel).
 
 use postflop_solver::gpu::*;
 use postflop_solver::*;
@@ -127,6 +127,7 @@ fn main() {
     let mut names = Vec::new();
     let mut config = GpuConfig::default();
     let (mut iterations, mut cpu_iterations, mut compressed) = (100u32, 5u32, true);
+    let mut profile = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -140,6 +141,7 @@ fn main() {
             "--vram-gb" => config.max_vram = Some((value() * (1u64 << 30) as f64) as u64),
             "--tile-mb" => config.tile_bytes = (value() * (1u64 << 20) as f64) as u64,
             "--f32" => compressed = false,
+            "--profile" => profile = true,
             #[cfg(feature = "gpu-host")]
             "--host" => config.host = true,
             _ => names.push(arg),
@@ -197,6 +199,12 @@ fn main() {
             exploitability / spot.pot as f32 * 100.0,
             start.elapsed().as_secs_f64() * 1e3
         );
+        if profile {
+            for (kernel, launches, blocks, seconds) in solver.profile_step(iterations).unwrap() {
+                let ms = seconds * 1e3;
+                println!("    {kernel:20} {launches:5} launches {blocks:9} blocks {ms:9.3} ms");
+            }
+        }
         let start = Instant::now();
         solver.write_back(&mut game, false).unwrap();
         println!(

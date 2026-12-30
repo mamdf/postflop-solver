@@ -49,6 +49,9 @@ impl Drop for Buffer {
     }
 }
 
+/// Launches, blocks and seconds per kernel.
+pub(super) type Profile = std::collections::BTreeMap<&'static str, (usize, usize, f64)>;
+
 pub(super) struct Launch<'a> {
     pub kernel: Kernel,
     pub params: &'a Params,
