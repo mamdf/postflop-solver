@@ -269,7 +269,7 @@ impl GpuSolver {
     /// It fails as [`write_back`](Self::write_back). `game` is then not solved.
     pub fn finalize(mut self, game: &mut PostFlopGame) -> Result<(), GpuError> {
         self.check_game(game)?;
-        let copied = match self.prepare(game) {
+        let copied = match self.prepare() {
             Ok(Some(roots)) => self.copy_solution(game, &roots),
             Ok(None) => {
                 self.write_back(game, false)?;
@@ -288,7 +288,7 @@ impl GpuSolver {
 
     /// Gives the strategies their final form and makes room for the values of the river of each
     /// line, which are too many to be held during the solve. `None` if there is no room.
-    fn prepare(&self, game: &PostFlopGame) -> Result<Option<Buffer>, GpuError> {
+    fn prepare(&self) -> Result<Option<Buffer>, GpuError> {
         let river = self.streets.len() - 1;
         let tables = &self.streets[river].tables;
         let lines = self.passes[PLAYER_IP as usize][river].plan.programs.len();
@@ -298,7 +298,7 @@ impl GpuSolver {
         if roots.max(hands) as u64 > self.spare_vram()? {
             return Ok(None);
         }
-        let merged = self.merge_strategies(game);
+        let merged = self.merge_hands(false);
         match merged.and_then(|()| self.device.alloc(roots)) {
             Ok(roots) => Ok(Some(roots)),
             Err(GpuError::OutOfMemory { .. }) => Ok(None),
@@ -307,69 +307,47 @@ impl GpuSolver {
     }
 
     /// Does on the device what [`merge`] does to the strategies that go to the game: the values must
-    /// be those of the same strategies.
-    fn merge_strategies(&self, game: &PostFlopGame) -> Result<(), GpuError> {
-        let Some(merged) = self.merged.as_ref().filter(|merged| !merged.is_empty()) else {
-            return Ok(());
-        };
+    /// be those of the same strategies. With `regrets`, also to them.
+    pub(super) fn merge_hands(&self, regrets: bool) -> Result<(), GpuError> {
         let (kernel, element) = if self.compressed {
             (Kernel::MergeI16, 2)
         } else {
             (Kernel::MergeF32, 4)
         };
-        for (street, player) in self
-            .streets
-            .iter()
-            .flat_map(|street| [(street, 0), (street, 1)])
-        {
-            let (tables, stride) = (&street.tables, street.tables.stride[player]);
-            let nodes = street.nodes.iter().filter_map(|node| match &node.kind {
-                Kind::Action {
-                    player: p,
-                    children,
-                } if *p == player => Some((node, children.len())),
-                _ => None,
-            });
-            let nodes: Vec<_> = nodes.collect();
-            let Some((any, _)) = nodes.first() else {
-                continue;
-            };
-            // The first hand of those that play the same, for each one on each board.
-            let mut first = vec![0u16; tables.boards.len() * stride];
-            into_par_chunks(&mut first, stride).for_each(|(board, first)| {
-                first.iter_mut().zip(0..).for_each(|(x, i)| *x = i);
-                let mut place = vec![None; self.hands(player)];
-                for (&hand, i) in tables.order_of(board, player).iter().zip(0..) {
-                    place[hand as usize] = Some(i);
-                }
-                let node = game.node_arena[any.arena[board] as usize].lock();
-                for &(hand, other) in merged.repeated(&node, player) {
-                    let places = (place[hand as usize], place[other as usize]);
-                    if let (Some(hand), Some(other)) = places {
-                        first[hand as usize] = other;
-                    }
-                }
-            });
-            let first = self.device.upload_new(&first)?;
-            for (node, actions) in nodes {
-                let params = Params {
-                    strat: self.strat.ptr() + element * node.store,
-                    same_own: first.ptr(),
-                    n_nodes: actions as u32,
-                    sp: stride as u32,
-                    ..Default::default()
+        for (street, first) in self.streets.iter().zip(&self.first_hands) {
+            let (tables, boards) = (&street.tables, street.tables.boards.len());
+            for node in &street.nodes {
+                let Kind::Action { player, children } = &node.kind else {
+                    continue;
                 };
-                self.launch(&Launch {
-                    kernel,
-                    params: &params,
-                    blocks: tables.boards.len(),
-                    threads: threads_for(stride),
-                    shared: 0,
-                    constants: None,
-                })?;
+                let (first, stride) = (&first[*player], tables.stride[*player]);
+                if first.bytes() == 0 {
+                    continue;
+                }
+                let merge = |values: &Buffer, rscale: u64| {
+                    let params = Params {
+                        strat: values.ptr() + element * node.store,
+                        rscale,
+                        same_own: first.ptr(),
+                        n_nodes: children.len() as u32,
+                        sp: stride as u32,
+                        ..Default::default()
+                    };
+                    self.launch(&Launch {
+                        kernel,
+                        params: &params,
+                        blocks: boards,
+                        threads: threads_for(stride),
+                        shared: 0,
+                        constants: None,
+                    })
+                };
+                merge(&self.strat, 0)?;
+                if regrets {
+                    let scales = self.rscale.ptr() + 4 * node.scale;
+                    merge(&self.regret, if self.compressed { scales } else { 0 })?;
+                }
             }
-            // `first` is in use until then.
-            self.device.sync()?;
         }
         Ok(())
     }
@@ -577,7 +555,7 @@ impl GpuSolver {
 }
 
 #[cfg(feature = "rayon")]
-fn into_par_chunks<T: Send>(
+pub(super) fn into_par_chunks<T: Send>(
     data: &mut [T],
     size: usize,
 ) -> impl IndexedParallelIterator<Item = (usize, &mut [T])> {
@@ -585,6 +563,9 @@ fn into_par_chunks<T: Send>(
 }
 
 #[cfg(not(feature = "rayon"))]
-fn into_par_chunks<T>(data: &mut [T], size: usize) -> impl Iterator<Item = (usize, &mut [T])> {
+pub(super) fn into_par_chunks<T>(
+    data: &mut [T],
+    size: usize,
+) -> impl Iterator<Item = (usize, &mut [T])> {
     data.chunks_mut(size).enumerate()
 }

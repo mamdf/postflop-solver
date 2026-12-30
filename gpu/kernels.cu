@@ -1182,18 +1182,32 @@ FN void chance_backward(const Params& p, u32 block, u32 threads, u32* mem) {
 
 // The strategies of hands that play the same (`MergedSuits` in `src/game/gpu/locks.rs`) differ by a
 // rounding error: gives them all that of the first one. A row of a node per block: the rows begin at
-// `strat`, `n_nodes` is the number of actions, and `same_own` has the first hand of each one.
+// `strat`, `n_nodes` is the number of actions, and `same_own` has the first hand of each one. The rows
+// are 16-bit regrets if there is a `rscale`, where their scales begin: those of the two hands can
+// differ.
 template <class T>
 FN void merge_hands(const Params& p, u32 block, u32 threads, u32*) {
     const u32 na = p.n_nodes;
     T* const row = mptr<T>(p.strat) + (u64)block * (na * p.sp);
     const u16* const first = ptr<u16>(p.same_own) + (u64)block * p.sp;
+    const float* const scale =
+        p.rscale ? ptr<float>(p.rscale) + (u64)block * ((p.sp + PFS_CHUNK - 1) / PFS_CHUNK) : nullptr;
     PAR(t) {
         for (u32 h = t; h < p.sp; h += threads) {
             const u32 from = first[h];
             if (from == h) continue;
-            for (u32 a = 0; a < na; a++)
-                row[(h / 2 * na + a) * 2 + h % 2] = row[(from / 2 * na + a) * 2 + from % 2];
+            const bool rescale = scale && h / PFS_CHUNK != from / PFS_CHUNK;
+            const float ratio =
+                rescale ? scale[from / PFS_CHUNK] * (1.f / fmaxf_(scale[h / PFS_CHUNK], 1e-30f)) : 1.f;
+            for (u32 a = 0; a < na; a++) {
+                T x = row[(from / 2 * na + a) * 2 + from % 2];
+                if (rescale) {
+                    const float r = -fmaxf_(-fmaxf_((float)(i16)x * ratio, -32767.f), -32767.f);
+                    // As in `own_node`, the integer is left in the low bits.
+                    x = (T)(bits(r + 12582912.f) & 0xffff);
+                }
+                row[(h / 2 * na + a) * 2 + h % 2] = x;
+            }
         }
     }
 }

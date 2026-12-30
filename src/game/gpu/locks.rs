@@ -2,7 +2,7 @@
 
 use super::device::{Buffer, Device};
 use super::plan::*;
-use super::transfer::place;
+use super::transfer::{into_par_chunks, place};
 use super::*;
 use crate::interface::{Game, GameNode};
 use crate::utility::into_par_iter;
@@ -132,6 +132,31 @@ impl MergedSuits {
     /// Hands of `player` that play the same as an earlier one at `node`, with the first of those.
     pub fn repeated(&self, node: &PostFlopNode, player: usize) -> &[(u16, u16)] {
         &self.repeated[self.dealt_suits(node)][player]
+    }
+
+    /// For each hand of `player` in the rows of a street, the first of those that play the same.
+    pub fn first_hands(&self, game: &PostFlopGame, street: &Street, player: usize) -> Vec<u16> {
+        let tables = &street.tables;
+        let mut first = vec![0; tables.boards.len() * tables.stride[player]];
+        let mut nodes = street.nodes.iter();
+        let Some(any) = nodes.find(|node| matches!(node.kind, Kind::Action { .. })) else {
+            return Vec::new();
+        };
+        into_par_chunks(&mut first, tables.stride[player]).for_each(|(board, first)| {
+            first.iter_mut().zip(0..).for_each(|(x, i)| *x = i);
+            let mut place = vec![None; game.private_cards[player].len()];
+            for (&hand, i) in tables.order_of(board, player).iter().zip(0..) {
+                place[hand as usize] = Some(i);
+            }
+            let node = game.node_arena[any.arena[board] as usize].lock();
+            for &(hand, other) in self.repeated(&node, player) {
+                let places = (place[hand as usize], place[other as usize]);
+                if let (Some(hand), Some(other)) = places {
+                    first[hand as usize] = other;
+                }
+            }
+        });
+        first
     }
 
     /// The largest difference that the locks make between hands that should play the same.
