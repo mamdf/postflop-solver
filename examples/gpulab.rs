@@ -25,7 +25,19 @@ fn spot(name: &str) -> (PostFlopGame, f32) {
             "22+,A2s+,K6s+,Q8s+,J8s+,T7s+,97s+,86s+,76s,65s,54s,A9o+,KTo+,QTo+,JTo", ("50%, 100%", "60%"), false),
         "turn5" => ("6h5s5c", "Kd", 60, 200, "99-22,AJs-A2s,K8s+,Q9s+,J8s+,T8s+,97s+,86s+,75s+,65s,54s,A9o+,KTo+",
             "22+,A2s+,K9s+,Q9s+,J9s+,T9s,98s,87s,76s,65s,ATo+,KJo+", ("33%, 75%", "60%"), true),
-        _ => panic!("{name}"),
+        _ => {
+            // srp-<flop>, 3bp-<flop>, two-<flop> (two sizes)
+            let (kind, flop) = name.split_once('-').expect(name);
+            let bb = "22+,A2s+,K5s+,Q7s+,J7s+,T7s+,96s+,85s+,75s+,64s+,54s,A8o+,KTo+,QTo+,JTo";
+            let bu = "22+,A2s+,K6s+,Q8s+,J8s+,T8s+,97s+,86s+,76s,65s,54s,A9o+,KTo+,QTo+,JTo";
+            let (b3, c3) = ("TT+,AJs+,A5s-A3s,KTs+,QJs,JTs,T9s,AQo+,KQo", "QQ-55,AQs-A8s,A5s-A4s,KTs+,QTs+,JTs,T9s,98s,87s,76s,AQo-AJo,KQo");
+            match kind {
+                "srp" => (flop, "", 55, 975, bb, bu, ("50%", "60%"), false),
+                "3bp" => (flop, "", 200, 900, b3, c3, ("33%, 75%", "60%"), false),
+                "two" => (flop, "", 55, 400, bb, bu, ("33%, 100%", "60%"), false),
+                _ => panic!("{name}"),
+            }
+        }
     };
     let cards = CardConfig { range: [r0.parse().unwrap(), r1.parse().unwrap()], flop: flop_from_str(flop).unwrap(),
         turn: if turn.is_empty() { NOT_DEALT } else { card_from_str(turn).unwrap() }, river: NOT_DEALT };
@@ -50,6 +62,8 @@ fn main() {
     let verify = std::env::var("VERIFY").is_ok();
     let curve = std::env::var("CURVE").is_ok();
     let targets = [1.0, 0.5, 0.3, 0.2, 0.1, 0.05, 0.03, 0.02, 0.01, 0.005, 0.003, 0.002, 0.001f32];
+    let mut all = vec![vec![Vec::new(); targets.len()]; args.len() - 5];
+    let mut time = vec![0.0f64; args.len() - 5];
     for name in args[0].split(',') {
         let (mut game, pot) = spot(name);
         let m = game.memory_usage();
@@ -57,7 +71,7 @@ fn main() {
         let mut cfg = GpuConfig { compression: bits16, ..Default::default() };
         if let Ok(x) = std::env::var("BLOCKS") { cfg.river_blocks = x.parse().unwrap(); }
         game.allocate_memory(bits16);
-        for v in &args[5..] {
+        for (vi, v) in args[5..].iter().enumerate() {
             let l = Sched::parse(v);
             *SCHED.lock().unwrap() = Some(l.clone());
             if verify { game = spot(name).0; game.allocate_memory(bits16); }
@@ -76,14 +90,24 @@ fn main() {
                     checks += c.elapsed().as_secs_f64();
                     if curve { print!("{}:{e:.4} ", t + 1); }
                     if e as f64 <= l.x2 { fine = true; }
-                    while next < targets.len() && e <= targets[next] { out += &format!(" {}:{}", targets[next], t + 1); next += 1; }
+                    while next < targets.len() && e <= targets[next] { out += &format!(" {}:{}", targets[next], t + 1); all[vi][next].push((t + 1) as f64); next += 1; }
                     if e <= last { break; }
                 }
             }
+            for k in next..targets.len() { if targets[k] >= last { all[vi][k].push(most as f64 * 1.3); } }
             let sec = start.elapsed().as_secs_f64();
             print!("{name} [{v}]{out} | end {e:.5}% {sec:.3}s, {:.2} ms/it, checks {checks:.2}s", (sec - checks) / done as f64 * 1e3);
+            time[vi] += sec;
             if verify { s.finalize(&mut game).unwrap(); print!(", stored {:.5}%", compute_exploitability(&game) / pot * 100.0); }
             println!();
         }
+    }
+    // geometric mean of the iterations to each target, over the spots
+    for (vi, v) in args[5..].iter().enumerate() {
+        print!("SUM {:7.2}s", time[vi]);
+        for (k, x) in all[vi].iter().enumerate() {
+            if !x.is_empty() { print!("  {}:{:.0}", targets[k], (x.iter().map(|x| x.ln()).sum::<f64>() / x.len() as f64).exp()); }
+        }
+        println!("  [{v}]");
     }
 }
