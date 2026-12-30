@@ -1,0 +1,343 @@
+//! The part of the CUDA driver API that the solver uses. `libcuda` is opened at run time, so the
+//! same binary works on machines without an NVIDIA GPU.
+
+use super::abi::*;
+use super::device::Launch;
+use super::GpuError;
+use libloading::Library;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::sync::{Arc, Mutex, Weak};
+
+type CuResult = c_int;
+type Handle = *mut c_void;
+
+/// `gpu/kernels.cu` compiled by `gpu/build.sh`.
+static KERNELS_IMAGE: &[u8] = include_bytes!("../../../gpu/kernels.fatbin");
+
+macro_rules! api {
+    ($($field:ident = $symbol:literal ($($arg:ty),*);)*) => {
+        struct Api {
+            $($field: unsafe extern "C" fn($($arg),*) -> CuResult,)*
+            _library: Library,
+        }
+
+        impl Api {
+            fn load() -> Result<Self, GpuError> {
+                #[cfg(windows)]
+                let names = ["nvcuda.dll"];
+                #[cfg(not(windows))]
+                let names = ["libcuda.so.1", "libcuda.so"];
+                let library = names
+                    .iter()
+                    .find_map(|name| unsafe { Library::new(name) }.ok())
+                    .ok_or_else(|| GpuError::Unavailable("the NVIDIA driver is not installed".into()))?;
+                unsafe {
+                    Ok(Self {
+                        $($field: *library.get(concat!($symbol, "\0").as_bytes()).map_err(|e| {
+                            GpuError::Unavailable(format!("the NVIDIA driver is too old: {e}"))
+                        })?,)*
+                        _library: library,
+                    })
+                }
+            }
+        }
+    };
+}
+
+api! {
+    init = "cuInit"(c_uint);
+    device_count = "cuDeviceGetCount"(*mut c_int);
+    device_get = "cuDeviceGet"(*mut c_int, c_int);
+    device_name = "cuDeviceGetName"(*mut c_char, c_int, c_int);
+    device_attribute = "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
+    ctx_create = "cuCtxCreate_v2"(*mut Handle, c_uint, c_int);
+    ctx_destroy = "cuCtxDestroy_v2"(Handle);
+    ctx_set = "cuCtxSetCurrent"(Handle);
+    ctx_sync = "cuCtxSynchronize"();
+    module_load = "cuModuleLoadDataEx"(*mut Handle, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
+    module_function = "cuModuleGetFunction"(*mut Handle, Handle, *const c_char);
+    mem_info = "cuMemGetInfo_v2"(*mut usize, *mut usize);
+    mem_alloc = "cuMemAlloc_v2"(*mut u64, usize);
+    mem_free = "cuMemFree_v2"(u64);
+    mem_host_alloc = "cuMemAllocHost_v2"(*mut *mut c_void, usize);
+    mem_host_free = "cuMemFreeHost"(*mut c_void);
+    memset = "cuMemsetD8_v2"(u64, u8, usize);
+    copy_htod = "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
+    copy_dtoh = "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
+    copy_dtod = "cuMemcpyDtoD_v2"(u64, u64, usize);
+    launch = "cuLaunchKernel"(
+        Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle,
+        *mut *mut c_void, *mut *mut c_void
+    );
+    error_name = "cuGetErrorName"(CuResult, *mut *const c_char);
+}
+
+const OUT_OF_MEMORY: CuResult = 2;
+const SCHED_BLOCKING_SYNC: c_uint = 4;
+const COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const JIT_ERROR_LOG_BUFFER: c_int = 5;
+const JIT_ERROR_LOG_BUFFER_SIZE: c_int = 6;
+
+/// Bytes moved per copy: the size of the page-locked bounce buffer.
+const STAGING: usize = 32 << 20;
+
+/// One CUDA context with the kernels loaded.
+pub(super) struct Cuda {
+    api: Api,
+    context: Handle,
+    kernels: Vec<Handle>,
+    name: String,
+    staging: Mutex<*mut c_void>,
+}
+
+unsafe impl Send for Cuda {}
+unsafe impl Sync for Cuda {}
+
+impl Cuda {
+    /// The context of device `ordinal`, shared by the solvers that are alive.
+    pub fn get(ordinal: usize) -> Result<Arc<Self>, GpuError> {
+        static OPEN: Mutex<Vec<(usize, Weak<Cuda>)>> = Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(_, cuda)| cuda.strong_count() > 0);
+        if let Some(cuda) = open
+            .iter()
+            .find(|(o, _)| *o == ordinal)
+            .and_then(|x| x.1.upgrade())
+        {
+            return Ok(cuda);
+        }
+        let cuda = Arc::new(Self::new(ordinal)?);
+        open.push((ordinal, Arc::downgrade(&cuda)));
+        Ok(cuda)
+    }
+
+    fn new(ordinal: usize) -> Result<Self, GpuError> {
+        let api = Api::load()?;
+        let unavailable =
+            |what: &str, code| GpuError::Unavailable(format!("{what}: {}", error_name(&api, code)));
+        unsafe {
+            let code = (api.init)(0);
+            if code != 0 {
+                return Err(unavailable("cuInit", code));
+            }
+            let mut count = 0;
+            (api.device_count)(&mut count);
+            if ordinal >= count as usize {
+                return Err(GpuError::Unavailable(format!(
+                    "device {ordinal} does not exist; there are {count}"
+                )));
+            }
+            let mut device = 0;
+            let code = (api.device_get)(&mut device, ordinal as c_int);
+            if code != 0 {
+                return Err(unavailable("cuDeviceGet", code));
+            }
+            let mut name = [0 as c_char; 128];
+            (api.device_name)(name.as_mut_ptr(), name.len() as c_int, device);
+            let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
+            let mut major = 0;
+            (api.device_attribute)(&mut major, COMPUTE_CAPABILITY_MAJOR, device);
+            if major < 8 {
+                return Err(GpuError::Unavailable(format!(
+                    "{name} is too old: an RTX 30 or a later GPU is needed"
+                )));
+            }
+
+            let mut context = std::ptr::null_mut();
+            let code = (api.ctx_create)(&mut context, SCHED_BLOCKING_SYNC, device);
+            if code != 0 {
+                return Err(unavailable("cuCtxCreate", code));
+            }
+            let mut cuda = Self {
+                api,
+                context,
+                kernels: Vec::new(),
+                name,
+                staging: Mutex::new(std::ptr::null_mut()),
+            };
+            cuda.load_kernels()?;
+            let mut staging = std::ptr::null_mut();
+            cuda.check(
+                "cuMemAllocHost",
+                (cuda.api.mem_host_alloc)(&mut staging, STAGING),
+            )?;
+            cuda.staging = Mutex::new(staging);
+            Ok(cuda)
+        }
+    }
+
+    unsafe fn load_kernels(&mut self) -> Result<(), GpuError> {
+        // a copy, because the image must be aligned
+        let mut image = vec![0u64; KERNELS_IMAGE.len().div_ceil(8)];
+        std::ptr::copy_nonoverlapping(
+            KERNELS_IMAGE.as_ptr(),
+            image.as_mut_ptr() as *mut u8,
+            KERNELS_IMAGE.len(),
+        );
+        let mut log = vec![0u8; 8192];
+        let mut options = [JIT_ERROR_LOG_BUFFER, JIT_ERROR_LOG_BUFFER_SIZE];
+        let mut values = [log.as_mut_ptr() as *mut c_void, log.len() as *mut c_void];
+        let mut module = std::ptr::null_mut();
+        let code = (self.api.module_load)(
+            &mut module,
+            image.as_ptr() as *const c_void,
+            options.len() as c_uint,
+            options.as_mut_ptr(),
+            values.as_mut_ptr(),
+        );
+        if code != 0 {
+            let log = String::from_utf8_lossy(&log);
+            return Err(GpuError::Unavailable(format!(
+                "the driver cannot load the kernels ({}): {}",
+                error_name(&self.api, code),
+                log.trim_end_matches('\0').trim()
+            )));
+        }
+        for name in KERNELS {
+            let symbol = CString::new(*name).unwrap();
+            let mut function = std::ptr::null_mut();
+            let code = (self.api.module_function)(&mut function, module, symbol.as_ptr());
+            self.check(name, code)?;
+            self.kernels.push(function);
+        }
+        Ok(())
+    }
+
+    fn check(&self, what: &str, code: CuResult) -> Result<(), GpuError> {
+        if code == 0 {
+            return Ok(());
+        }
+        Err(GpuError::Device(format!(
+            "{what}: {}",
+            error_name(&self.api, code)
+        )))
+    }
+
+    /// Makes the context current: the caller may be on another thread than the last call.
+    fn bind(&self) -> Result<(), GpuError> {
+        self.check("cuCtxSetCurrent", unsafe {
+            (self.api.ctx_set)(self.context)
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn memory(&self) -> Result<(u64, u64), GpuError> {
+        self.bind()?;
+        let (mut free, mut total) = (0, 0);
+        self.check("cuMemGetInfo", unsafe {
+            (self.api.mem_info)(&mut free, &mut total)
+        })?;
+        Ok((free as u64, total as u64))
+    }
+
+    pub fn alloc(&self, bytes: usize) -> Result<u64, GpuError> {
+        self.bind()?;
+        let mut ptr = 0;
+        match unsafe { (self.api.mem_alloc)(&mut ptr, bytes) } {
+            OUT_OF_MEMORY => Err(GpuError::OutOfMemory {
+                needed: bytes as u64,
+                available: self.memory()?.0,
+            }),
+            code => self.check("cuMemAlloc", code).map(|()| ptr),
+        }
+    }
+
+    pub fn free(&self, ptr: u64) {
+        if self.bind().is_ok() {
+            unsafe { (self.api.mem_free)(ptr) };
+        }
+    }
+
+    pub fn zero(&self, ptr: u64, bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        self.check("cuMemsetD8", unsafe { (self.api.memset)(ptr, 0, bytes) })
+    }
+
+    pub fn upload(&self, dst: u64, src: *const c_void, bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        for at in (0..bytes).step_by(STAGING) {
+            let n = STAGING.min(bytes - at);
+            unsafe {
+                std::ptr::copy_nonoverlapping((src as *const u8).add(at), *staging as *mut u8, n);
+                let code = (self.api.copy_htod)(dst + at as u64, *staging, n);
+                self.check("cuMemcpyHtoD", code)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn download(&self, dst: *mut c_void, src: u64, bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        for at in (0..bytes).step_by(STAGING) {
+            let n = STAGING.min(bytes - at);
+            unsafe {
+                let code = (self.api.copy_dtoh)(*staging, src + at as u64, n);
+                self.check("cuMemcpyDtoH", code)?;
+                std::ptr::copy_nonoverlapping(*staging as *const u8, (dst as *mut u8).add(at), n);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        self.check("cuMemcpyDtoD", unsafe {
+            (self.api.copy_dtod)(dst, src, bytes)
+        })
+    }
+
+    pub fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
+        self.bind()?;
+        let mut args = [launch.params as *const Params as *mut c_void];
+        let code = unsafe {
+            (self.api.launch)(
+                self.kernels[launch.kernel as usize],
+                launch.blocks as c_uint,
+                1,
+                1,
+                launch.threads as c_uint,
+                1,
+                1,
+                launch.shared as c_uint,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.check(KERNELS[launch.kernel as usize], code)
+    }
+
+    pub fn sync(&self) -> Result<(), GpuError> {
+        self.bind()?;
+        self.check("cuCtxSynchronize", unsafe { (self.api.ctx_sync)() })
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        let staging = *self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
+        if self.bind().is_ok() {
+            unsafe {
+                if !staging.is_null() {
+                    (self.api.mem_host_free)(staging);
+                }
+                (self.api.ctx_destroy)(self.context);
+            }
+        }
+    }
+}
+
+fn error_name(api: &Api, code: CuResult) -> String {
+    let mut name = std::ptr::null();
+    unsafe {
+        if (api.error_name)(code, &mut name) == 0 && !name.is_null() {
+            return CStr::from_ptr(name).to_string_lossy().into_owned();
+        }
+    }
+    format!("CUDA error {code}")
+}

@@ -1,6 +1,8 @@
 mod base;
 mod cursor;
 mod evaluation;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod interpreter;
 mod node;
 

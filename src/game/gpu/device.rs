@@ -1,0 +1,214 @@
+//! Where the kernels run: a CUDA device, or the host build of the same kernels (tests).
+
+use super::abi::*;
+use super::cuda::Cuda;
+use super::GpuError;
+use std::ffi::c_void;
+use std::sync::Arc;
+
+pub(super) enum Device {
+    Cuda(Arc<Cuda>),
+    #[cfg(feature = "gpu-host")]
+    Host(super::host::Host),
+}
+
+/// Device memory, freed on drop.
+pub(super) struct Buffer {
+    ptr: u64,
+    bytes: usize,
+    cuda: Option<Arc<Cuda>>,
+    #[cfg(feature = "gpu-host")]
+    _host: Vec<u128>,
+}
+
+impl Buffer {
+    pub fn empty() -> Self {
+        Self {
+            ptr: 0,
+            bytes: 0,
+            cuda: None,
+            #[cfg(feature = "gpu-host")]
+            _host: Vec::new(),
+        }
+    }
+
+    pub fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(cuda) = &self.cuda {
+            cuda.free(self.ptr);
+        }
+    }
+}
+
+pub(super) struct Launch<'a> {
+    pub kernel: Kernel,
+    pub params: &'a Params,
+    pub blocks: usize,
+    pub threads: usize,
+    pub shared: usize,
+}
+
+impl Device {
+    pub fn name(&self) -> String {
+        match self {
+            Device::Cuda(cuda) => cuda.name().to_string(),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => "host".to_string(),
+        }
+    }
+
+    /// Free and total device memory, in bytes.
+    pub fn memory(&self) -> Result<(u64, u64), GpuError> {
+        match self {
+            Device::Cuda(cuda) => cuda.memory(),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => Ok((u64::MAX, u64::MAX)),
+        }
+    }
+
+    pub fn alloc(&self, bytes: usize) -> Result<Buffer, GpuError> {
+        if bytes == 0 {
+            return Ok(Buffer::empty());
+        }
+        match self {
+            Device::Cuda(cuda) => Ok(Buffer {
+                ptr: cuda.alloc(bytes)?,
+                bytes,
+                cuda: Some(cuda.clone()),
+                #[cfg(feature = "gpu-host")]
+                _host: Vec::new(),
+            }),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => {
+                let mut host = vec![0u128; bytes.div_ceil(16)];
+                Ok(Buffer {
+                    ptr: host.as_mut_ptr() as u64,
+                    bytes,
+                    cuda: None,
+                    _host: host,
+                })
+            }
+        }
+    }
+
+    pub fn alloc_zeroed(&self, bytes: usize) -> Result<Buffer, GpuError> {
+        let buffer = self.alloc(bytes)?;
+        if let (Device::Cuda(cuda), true) = (self, bytes > 0) {
+            cuda.zero(buffer.ptr, bytes)?;
+        }
+        Ok(buffer)
+    }
+
+    pub fn upload_new<T: Pod>(&self, data: &[T]) -> Result<Buffer, GpuError> {
+        let buffer = self.alloc(std::mem::size_of_val(data))?;
+        self.upload(&buffer, 0, data)?;
+        Ok(buffer)
+    }
+
+    /// Copies `data` to `buffer`, `offset` elements after its start.
+    pub fn upload<T: Pod>(
+        &self,
+        buffer: &Buffer,
+        offset: usize,
+        data: &[T],
+    ) -> Result<(), GpuError> {
+        let (at, bytes) = range::<T>(buffer, offset, data.len());
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Device::Cuda(cuda) => cuda.upload(at, data.as_ptr() as *const c_void, bytes),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, at as *mut u8, bytes)
+                };
+                Ok(())
+            }
+        }
+    }
+
+    pub fn download<T: Pod>(
+        &self,
+        buffer: &Buffer,
+        offset: usize,
+        data: &mut [T],
+    ) -> Result<(), GpuError> {
+        let (at, bytes) = range::<T>(buffer, offset, data.len());
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Device::Cuda(cuda) => cuda.download(data.as_mut_ptr() as *mut c_void, at, bytes),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        at as *const u8,
+                        data.as_mut_ptr() as *mut u8,
+                        bytes,
+                    )
+                };
+                Ok(())
+            }
+        }
+    }
+
+    /// Copies the first `bytes` of `src` to the beginning of `dst`, in launch order.
+    pub fn copy(&self, dst: &Buffer, src: &Buffer, bytes: usize) -> Result<(), GpuError> {
+        assert!(bytes <= dst.bytes && bytes <= src.bytes);
+        match self {
+            Device::Cuda(cuda) => cuda.copy(dst.ptr, src.ptr, bytes),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.ptr as *const u8, dst.ptr as *mut u8, bytes)
+                };
+                Ok(())
+            }
+        }
+    }
+
+    /// Queues a kernel. Launches run one after the other.
+    pub fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
+        if launch.blocks == 0 {
+            return Ok(());
+        }
+        match self {
+            Device::Cuda(cuda) => cuda.launch(launch),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(host) => {
+                host.launch(launch);
+                Ok(())
+            }
+        }
+    }
+
+    /// Waits for every queued launch.
+    pub fn sync(&self) -> Result<(), GpuError> {
+        match self {
+            Device::Cuda(cuda) => cuda.sync(),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => Ok(()),
+        }
+    }
+}
+
+fn range<T>(buffer: &Buffer, offset: usize, len: usize) -> (u64, usize) {
+    let size = std::mem::size_of::<T>();
+    let (at, bytes) = (offset * size, len * size);
+    assert!(
+        at + bytes <= buffer.bytes,
+        "copy outside of a device buffer"
+    );
+    (buffer.ptr + at as u64, bytes)
+}
