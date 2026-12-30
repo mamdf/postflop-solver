@@ -44,6 +44,11 @@ pub(super) struct StreetBoards {
 }
 
 impl StreetBoards {
+    /// The hands of a player on a board, in device order.
+    pub fn order_of(&self, board: usize, player: usize) -> &[u16] {
+        &self.order[self.boards[board].tab as usize][player]
+    }
+
     pub fn bytes(&self) -> u64 {
         let mut n = self.boards.len() * 16;
         n += (self.back_board.len() + self.first_child.len()) * 4;

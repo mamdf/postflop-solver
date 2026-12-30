@@ -5,8 +5,11 @@ use super::abi::*;
 use super::device::Launch;
 use super::GpuError;
 use libloading::Library;
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 type CuResult = c_int;
 type Handle = *mut c_void;
@@ -65,6 +68,7 @@ api! {
     memset = "cuMemsetD8_v2"(u64, u8, usize);
     copy_htod = "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     copy_dtoh = "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
+    copy_dtoh_async = "cuMemcpyDtoHAsync_v2"(*mut c_void, u64, usize, Handle);
     copy_dtod = "cuMemcpyDtoD_v2"(u64, u64, usize);
     launch = "cuLaunchKernel"(
         Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle,
@@ -86,7 +90,7 @@ const JIT_ERROR_LOG_BUFFER_SIZE: c_int = 6;
 const MAX_REGISTERS: usize = 96;
 
 /// Bytes moved per copy: the size of the page-locked bounce buffer.
-const STAGING: usize = 32 << 20;
+pub(super) const STAGING: usize = 32 << 20;
 
 /// One CUDA context with the kernels loaded.
 pub(super) struct Cuda {
@@ -95,7 +99,10 @@ pub(super) struct Cuda {
     banks: Mutex<Vec<Bank>>,
     name: String,
     max_shared: usize,
-    staging: Mutex<*mut c_void>,
+    /// The bounce buffers that nobody uses now.
+    staging: Mutex<Vec<*mut c_void>>,
+    /// If a call failed.
+    failed: AtomicBool,
 }
 
 /// The kernels, with a constant memory of their own. There is a bank per traverser, so that the
@@ -109,6 +116,108 @@ struct Bank {
 
 pub(super) const BANKS: usize = 2;
 
+static IDLE: Mutex<Idle<Cuda>> = Mutex::new(Idle::new());
+/// The time of `IDLE` is another one.
+static NEW_TIME: Condvar = Condvar::new();
+
+/// What stays open for a while without a user.
+struct Idle<T> {
+    time: Duration,
+    /// Each one with the last time that somebody else had it.
+    held: Vec<(Arc<T>, Instant)>,
+    /// If a thread is looking at them.
+    watched: bool,
+}
+
+impl<T> Idle<T> {
+    const fn new() -> Self {
+        Self {
+            time: Duration::ZERO,
+            held: Vec::new(),
+            watched: false,
+        }
+    }
+
+    fn hold(&mut self, item: &Arc<T>, now: Instant) {
+        if self.time.is_zero() {
+            return;
+        }
+        match self.held.iter_mut().find(|(x, _)| Arc::ptr_eq(x, item)) {
+            Some((_, last)) => *last = now,
+            None => self.held.push((item.clone(), now)),
+        }
+    }
+
+    /// Gives back those that `f` chooses, by the last time that somebody had them.
+    fn take(&mut self, f: impl Fn(&T, Instant) -> bool) -> Vec<Arc<T>> {
+        let held = std::mem::take(&mut self.held).into_iter();
+        let (taken, held) = held.partition(|(item, last)| f(item, *last));
+        self.held = held;
+        let taken: Vec<_> = taken;
+        taken.into_iter().map(|(item, _)| item).collect()
+    }
+
+    /// Gives back those that nobody used for the whole time.
+    fn take_old(&mut self, now: Instant) -> Vec<Arc<T>> {
+        for (item, last) in &mut self.held {
+            if Arc::strong_count(item) > 1 {
+                *last = now;
+            }
+        }
+        let time = self.time;
+        self.take(|_, last| now.duration_since(last) >= time)
+    }
+}
+
+/// A bounce buffer for as long as somebody needs it. It is not a lock: whoever waits for the threads
+/// of rayon may take another solve of the same GPU meanwhile.
+struct Staging<'a> {
+    cuda: &'a Cuda,
+    at: *mut c_void,
+    /// If the GPU may still write to it.
+    busy: Cell<bool>,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        if self.busy.get() {
+            let _ = self.cuda.sync();
+        }
+        lock(&self.cuda.staging).push(self.at);
+    }
+}
+
+fn keep_open(cuda: &Arc<Cuda>) {
+    let mut idle = lock(&IDLE);
+    idle.hold(cuda, Instant::now());
+    if idle.watched || idle.held.is_empty() {
+        return;
+    }
+    // Without the thread it stays open.
+    let watch = std::thread::Builder::new().spawn(|| loop {
+        let idle = lock(&IDLE);
+        let wait = (idle.time / 8).max(Duration::from_millis(10));
+        let woken = NEW_TIME.wait_timeout(idle, wait);
+        let (mut idle, _) = woken.unwrap_or_else(|e| e.into_inner());
+        let mut old = idle.take_old(Instant::now());
+        old.extend(idle.take(|cuda, _| cuda.failed.load(Relaxed)));
+        idle.watched = !idle.held.is_empty();
+        let watched = idle.watched;
+        // Closing takes a while.
+        drop(idle);
+        drop(old);
+        if !watched {
+            break;
+        }
+    });
+    idle.watched = watch.is_ok();
+}
+
+/// Nothing is left half done by a panic.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
@@ -116,18 +225,27 @@ impl Cuda {
     /// The context of device `ordinal`, shared by the solvers that are alive.
     pub fn get(ordinal: usize) -> Result<Arc<Self>, GpuError> {
         static OPEN: Mutex<Vec<(usize, Weak<Cuda>)>> = Mutex::new(Vec::new());
-        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        open.retain(|(_, cuda)| cuda.strong_count() > 0);
-        if let Some(cuda) = open
-            .iter()
-            .find(|(o, _)| *o == ordinal)
-            .and_then(|x| x.1.upgrade())
-        {
-            return Ok(cuda);
-        }
-        let cuda = Arc::new(Self::new(ordinal)?);
-        open.push((ordinal, Arc::downgrade(&cuda)));
+        let mut open = lock(&OPEN);
+        // After an error of the device, a context only gives errors and keeps its memory.
+        let failed = lock(&IDLE).take(|cuda, _| cuda.failed.load(Relaxed));
+        drop(failed);
+        open.retain(|(_, cuda)| cuda.upgrade().is_some_and(|x| !x.failed.load(Relaxed)));
+        let found = open.iter().find(|(o, _)| *o == ordinal);
+        let cuda = match found.and_then(|x| x.1.upgrade()) {
+            Some(cuda) => cuda,
+            None => {
+                let cuda = Arc::new(Self::new(ordinal)?);
+                open.push((ordinal, Arc::downgrade(&cuda)));
+                cuda
+            }
+        };
+        keep_open(&cuda);
         Ok(cuda)
+    }
+
+    pub fn set_idle_time(time: Duration) {
+        lock(&IDLE).time = time;
+        NEW_TIME.notify_all();
     }
 
     fn new(ordinal: usize) -> Result<Self, GpuError> {
@@ -176,18 +294,15 @@ impl Cuda {
                 banks: Mutex::new(Vec::new()),
                 name,
                 max_shared: max_shared as usize,
-                staging: Mutex::new(std::ptr::null_mut()),
+                staging: Mutex::new(Vec::new()),
+                failed: AtomicBool::new(false),
             };
             for _ in 0..BANKS {
                 let bank = cuda.load_kernels()?;
                 cuda.banks.get_mut().unwrap().push(bank);
             }
-            let mut staging = std::ptr::null_mut();
-            cuda.check(
-                "cuMemAllocHost",
-                (cuda.api.mem_host_alloc)(&mut staging, STAGING),
-            )?;
-            cuda.staging = Mutex::new(staging);
+            // It is needed soon.
+            cuda.staging()?;
             Ok(cuda)
         }
     }
@@ -253,6 +368,7 @@ impl Cuda {
         if code == 0 {
             return Ok(());
         }
+        self.failed.store(true, Relaxed);
         Err(GpuError::Device(format!(
             "{what}: {}",
             error_name(&self.api, code)
@@ -307,14 +423,30 @@ impl Cuda {
         self.check("cuMemsetD8", unsafe { (self.api.memset)(ptr, 0, bytes) })
     }
 
+    fn staging(&self) -> Result<Staging<'_>, GpuError> {
+        let free = lock(&self.staging).pop();
+        let mut at = free.unwrap_or(std::ptr::null_mut());
+        if at.is_null() {
+            self.bind()?;
+            self.check("cuMemAllocHost", unsafe {
+                (self.api.mem_host_alloc)(&mut at, STAGING)
+            })?;
+        }
+        Ok(Staging {
+            cuda: self,
+            at,
+            busy: Cell::new(false),
+        })
+    }
+
     pub fn upload(&self, dst: u64, src: *const c_void, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
-        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        let staging = self.staging()?;
         for at in (0..bytes).step_by(STAGING) {
             let n = STAGING.min(bytes - at);
             unsafe {
-                std::ptr::copy_nonoverlapping((src as *const u8).add(at), *staging as *mut u8, n);
-                let code = (self.api.copy_htod)(dst + at as u64, *staging, n);
+                std::ptr::copy_nonoverlapping((src as *const u8).add(at), staging.at as *mut u8, n);
+                let code = (self.api.copy_htod)(dst + at as u64, staging.at, n);
                 self.check("cuMemcpyHtoD", code)?;
             }
         }
@@ -323,14 +455,47 @@ impl Cuda {
 
     pub fn download(&self, dst: *mut c_void, src: u64, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
-        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        let staging = self.staging()?;
         for at in (0..bytes).step_by(STAGING) {
             let n = STAGING.min(bytes - at);
             unsafe {
-                let code = (self.api.copy_dtoh)(*staging, src + at as u64, n);
+                let code = (self.api.copy_dtoh)(staging.at, src + at as u64, n);
                 self.check("cuMemcpyDtoH", code)?;
-                std::ptr::copy_nonoverlapping(*staging as *const u8, (dst as *mut u8).add(at), n);
+                std::ptr::copy_nonoverlapping(staging.at as *const u8, (dst as *mut u8).add(at), n);
             }
+        }
+        Ok(())
+    }
+
+    /// Hands `f` each `(address, bytes)` of `parts`, up to half of `STAGING` long, while the next one
+    /// is on its way.
+    pub fn stream<P>(
+        &self,
+        mut parts: impl Iterator<Item = ((u64, usize), P)>,
+        mut f: impl FnMut(P, *const c_void, usize) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        self.bind()?;
+        let staging = self.staging()?;
+        let mut half = 0;
+        let mut start = || {
+            let Some(((src, bytes), with)) = parts.next() else {
+                return Ok(None);
+            };
+            assert!(bytes <= STAGING / 2);
+            let to = unsafe { (staging.at as *mut u8).add(half * STAGING / 2) } as *mut c_void;
+            half ^= 1;
+            let null = std::ptr::null_mut();
+            staging.busy.set(true);
+            let code = unsafe { (self.api.copy_dtoh_async)(to, src, bytes, null) };
+            self.check("cuMemcpyDtoHAsync", code)?;
+            Ok(Some((with, to, bytes)))
+        };
+        let mut next = start()?;
+        while let Some((with, data, bytes)) = next {
+            self.sync()?;
+            staging.busy.set(false);
+            next = start()?;
+            f(with, data, bytes)?;
         }
         Ok(())
     }
@@ -345,7 +510,7 @@ impl Cuda {
     pub fn launch(&self, launch: &Launch) -> Result<(), GpuError> {
         self.bind()?;
         // Held until the launch is in the queue: another solver may want other constants.
-        let mut banks = self.banks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut banks = lock(&self.banks);
         let bank = &mut banks[launch.constants.map_or(0, |c| c.bank)];
         if let Some(constants) = launch.constants {
             if bank.loaded != constants.id {
@@ -382,11 +547,11 @@ impl Cuda {
 
 impl Drop for Cuda {
     fn drop(&mut self) {
-        let staging = *self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
         if self.bind().is_ok() {
+            let staging = self.staging.get_mut().unwrap_or_else(|e| e.into_inner());
             unsafe {
-                if !staging.is_null() {
-                    (self.api.mem_host_free)(staging);
+                for buffer in staging.drain(..) {
+                    (self.api.mem_host_free)(buffer);
                 }
                 (self.api.ctx_destroy)(self.context);
             }
@@ -402,4 +567,39 @@ fn error_name(api: &Api, code: CuResult) -> String {
         }
     }
     format!("CUDA error {code}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes_what_nobody_uses() {
+        let (start, minute) = (Instant::now(), Duration::from_secs(60));
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut idle = Idle::new();
+        let used = Arc::new("used");
+        idle.hold(&used, start);
+        assert!(idle.held.is_empty(), "it is off by default");
+        idle.time = minute;
+        idle.hold(&used, start);
+        idle.hold(&used, start);
+        idle.hold(&Arc::new("unused"), start);
+        idle.hold(&Arc::new("broken"), start);
+        assert_eq!(idle.held.len(), 3);
+
+        let broken = idle.take(|&x, _| x == "broken");
+        assert_eq!(broken, [Arc::new("broken")]);
+        let mut take = |seconds| {
+            let old = idle.take_old(after(seconds));
+            old.iter().map(|x| **x).collect::<Vec<_>>()
+        };
+        assert!(take(50).is_empty());
+        assert_eq!(take(70), ["unused"]);
+        assert!(take(75).is_empty());
+        idle.hold(&used, after(100));
+        drop(used);
+        let mut take = |seconds| idle.take_old(after(seconds)).len();
+        assert_eq!([take(159), take(160)], [0, 1]);
+    }
 }

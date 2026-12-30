@@ -1,0 +1,590 @@
+//! Moves strategies, regrets and values between the device and the game.
+
+use super::abi::*;
+use super::device::*;
+use super::engine::{threads_for, GpuSolver, Mode, Shape};
+use super::locks;
+use super::plan::*;
+use super::*;
+use crate::interface::*;
+use crate::utility::{encode_signed_slice, finalize, into_par_iter};
+use std::ops::Range;
+
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
+
+/// A node of the betting tree with a player to act, on one board.
+struct Row<'a> {
+    node: &'a TreeNode,
+    player: usize,
+    actions: usize,
+    board: usize,
+    stride: usize,
+    /// Hands of the player in the order of the device.
+    order: &'a [u16],
+    /// Hands that the kernels go through: on the flop and turn, also the padding.
+    seen: usize,
+}
+
+impl Row<'_> {
+    fn arena(&self) -> u32 {
+        self.node.arena[self.board]
+    }
+
+    /// Its elements in the strategy and regret arrays of the device.
+    fn len(&self) -> usize {
+        self.actions * self.stride
+    }
+
+    fn at(&self) -> usize {
+        self.node.store as usize + self.board * self.len()
+    }
+
+    /// The scales of the chunks of its first `hands`. Those that the kernels never see are old.
+    fn scales<'s>(&self, scales: &'s [f32], hands: usize) -> &'s [f32] {
+        let first = self.node.scale as usize + self.board * chunks(self.stride);
+        &scales[first..][..chunks(hands)]
+    }
+
+    /// Writes `values` in the order of the CPU. `same`: as for [`merge`].
+    fn write<T: Copy + Default>(&self, values: &[T], to: &mut [T], same: &[(u16, u16)]) {
+        let (na, hands) = (self.actions, to.len() / self.actions);
+        if self.order.len() < hands {
+            to.fill(T::default());
+        }
+        assert!(to.len() == na * hands && self.order.iter().all(|&hand| (hand as usize) < hands));
+        // `place`, two hands at a time
+        for (values, pair) in values.chunks_exact(2 * na).zip(self.order.chunks(2)) {
+            for (k, &hand) in pair.iter().enumerate() {
+                for a in 0..na {
+                    // This loop is most of the time of a copy.
+                    unsafe { *to.get_unchecked_mut(a * hands + hand as usize) = values[2 * a + k] };
+                }
+            }
+        }
+        to.chunks_exact_mut(hands).for_each(|row| merge(row, same));
+    }
+}
+
+/// Gives the first hand of each pair of `same` the value of the second. Hands that differ in merged
+/// suits play the same, and the CPU stores exactly the same for them, but the rounding of the GPU
+/// does not.
+fn merge<T: Copy>(row: &mut [T], same: &[(u16, u16)]) {
+    for &(hand, other) in same {
+        row[hand as usize] = row[other as usize];
+    }
+}
+
+/// Position of a hand's action in the row of a node with `na` actions: the actions of each pair of
+/// hands are next to each other.
+pub(super) fn place(hand: usize, action: usize, na: usize) -> usize {
+    (hand / 2 * na + action) * 2 + hand % 2
+}
+
+/// Joins items that take `len` elements of a buffer from `at` on, in that order, in parts for
+/// [`Device::stream`]. Each item gets its position in the part.
+fn parts<T, I>(
+    items: impl Iterator<Item = (usize, usize, I)>,
+) -> impl Iterator<Item = (Range<usize>, Vec<(Range<usize>, I)>)> {
+    let most = PART / std::mem::size_of::<T>();
+    let mut items = items.peekable();
+    std::iter::from_fn(move || {
+        let &(start, ..) = items.peek()?;
+        let mut end = start;
+        let mut part = Vec::new();
+        while let Some((at, len, item)) = items.next_if(|(at, len, _)| at + len - start <= most) {
+            end = at + len;
+            part.push((at - start..end - start, item));
+        }
+        assert!(end > start, "an item does not fit in a part");
+        Some((start..end, part))
+    })
+}
+
+/// Values of a node for all the hands of a player, which `finalize` keeps for some nodes.
+#[derive(Clone, Copy)]
+enum Whole {
+    /// Those of a chance node, for the player who did not act last.
+    Chance,
+    /// Those of the first node of a street, for the player in position.
+    InPosition,
+}
+
+impl GpuSolver {
+    /// Private hands of a player: every one is valid on the root street.
+    fn hands(&self, player: usize) -> usize {
+        self.streets[0].tables.order[0][player].len()
+    }
+
+    /// The rows of each node, in the order of the device.
+    fn nodes(&self) -> impl Iterator<Item = impl Iterator<Item = Row<'_>>> {
+        let nodes = self.streets.iter().flat_map(|street| {
+            let nodes = street.nodes.iter();
+            nodes.map(|node| (&street.tables, node))
+        });
+        nodes.filter_map(|(tables, node)| {
+            let Kind::Action { player, children } = &node.kind else {
+                return None;
+            };
+            let (player, actions) = (*player, children.len());
+            Some((0..node.arena.len()).map(move |board| {
+                let stride = tables.stride[player];
+                let order = tables.order_of(board, player);
+                Row {
+                    node,
+                    player,
+                    actions,
+                    board,
+                    stride,
+                    order,
+                    seen: if tables.street == 2 {
+                        order.len()
+                    } else {
+                        stride
+                    },
+                }
+            }))
+        })
+    }
+
+    /// Continues from the regrets and strategies of `game`, such as those of a solve that
+    /// [`write_back`](Self::write_back) stored with its regrets.
+    pub fn load_state(&mut self, game: &PostFlopGame) -> Result<(), GpuError> {
+        self.check_storage(game)?;
+        let mut total = [0.0; 2];
+        if self.compressed {
+            for row in self.nodes().flatten() {
+                let scale = game.node_arena[row.arena() as usize]
+                    .lock()
+                    .strategy_scale();
+                total[row.player] = f64::max(total[row.player], scale as f64);
+            }
+            self.strat_total = total;
+        }
+        for rows in self.nodes() {
+            let rows: Vec<_> = rows.collect();
+            if self.compressed {
+                let total = total[rows[0].player] as f32;
+                self.load(game, &rows, &self.strat, |node| {
+                    let ratio = if total > 0.0 {
+                        node.strategy_scale() / total
+                    } else {
+                        0.0
+                    };
+                    let values = node.strategy_compressed().iter();
+                    values.map(|&x| (x as f32 * ratio + 0.5) as u16).collect()
+                })?;
+                self.load(game, &rows, &self.regret, |node| {
+                    node.regrets_compressed().to_vec()
+                })?;
+                let scales = rows.iter().flat_map(|row| {
+                    let scale = game.node_arena[row.arena() as usize].lock().regret_scale();
+                    std::iter::repeat_n(scale, chunks(row.stride))
+                });
+                let scales: Vec<f32> = scales.collect();
+                let at = rows[0].node.scale as usize;
+                self.device.upload(&self.rscale, at, &scales)?;
+            } else {
+                self.load(game, &rows, &self.strat, |node| node.strategy().to_vec())?;
+                self.load(game, &rows, &self.regret, |node| node.regrets().to_vec())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Uploads what `f` gives for the rows of a node.
+    fn load<T: Pod + Default>(
+        &self,
+        game: &PostFlopGame,
+        rows: &[Row],
+        to: &Buffer,
+        f: impl Fn(&PostFlopNode) -> Vec<T> + Sync + Send,
+    ) -> Result<(), GpuError> {
+        let len = rows[0].len();
+        let mut data = vec![T::default(); rows.len() * len];
+        into_par_chunks(&mut data, len).for_each(|(b, out)| {
+            let row = &rows[b];
+            let values = f(&game.node_arena[row.arena() as usize].lock());
+            let hands = values.len() / row.actions;
+            for (i, &h) in row.order.iter().enumerate() {
+                for a in 0..row.actions {
+                    out[place(i, a, row.actions)] = values[a * hands + h as usize];
+                }
+            }
+        });
+        self.device.upload(to, rows[0].at(), &data)
+    }
+
+    fn check_storage(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        if game.is_memory_allocated() != Some(self.compressed) || !game.is_ready() {
+            return Err(GpuError::Unsupported(
+                "the storage of the game changed since the solver was built".into(),
+            ));
+        }
+        if Shape::of(game) != self.shape {
+            return Err(GpuError::Unsupported(
+                "the solver was built for another game".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_game(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        self.check_storage(game)?;
+        if locks::fingerprint(game) != self.locks_fingerprint {
+            return Err(GpuError::Unsupported(
+                "the locks of the game changed since the solver was built".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Copies the strategies to `game`, which must be the game that the solver was built from.
+    ///
+    /// Fails if the locks changed since then: they need a new solver. If the GPU fails, the game is
+    /// left without iterations.
+    ///
+    /// The regrets are only needed to go on solving on the CPU. To end the solve, use
+    /// [`finalize`](Self::finalize) instead.
+    pub fn write_back(
+        &self,
+        game: &mut PostFlopGame,
+        include_regrets: bool,
+    ) -> Result<(), GpuError> {
+        self.check_game(game)?;
+        let mut copied = self.copy_strategies(game);
+        if include_regrets {
+            copied = copied.and_then(|()| self.copy_regrets(game));
+        }
+        if copied.is_err() {
+            game.forget_iterations();
+        }
+        copied
+    }
+
+    /// Ends the solve: stores the strategies and their expected values in `game`, which must be the
+    /// game that the solver was built from, as [`finalize`](crate::finalize) after a solve on the
+    /// CPU.
+    ///
+    /// It fails as [`write_back`](Self::write_back). `game` is then not solved.
+    pub fn finalize(mut self, game: &mut PostFlopGame) -> Result<(), GpuError> {
+        self.check_game(game)?;
+        let copied = match self.prepare(game) {
+            Ok(Some(roots)) => self.copy_solution(game, &roots),
+            Ok(None) => {
+                self.write_back(game, false)?;
+                drop(self);
+                finalize(game);
+                return Ok(());
+            }
+            Err(error) => Err(error),
+        };
+        match copied {
+            Ok(()) => game.set_solved(),
+            Err(_) => game.forget_iterations(),
+        }
+        copied
+    }
+
+    /// Gives the strategies their final form and makes room for the values of the river of each
+    /// line, which are too many to be held during the solve. `None` if there is no room.
+    fn prepare(&self, game: &PostFlopGame) -> Result<Option<Buffer>, GpuError> {
+        let river = self.streets.len() - 1;
+        let tables = &self.streets[river].tables;
+        let lines = self.passes[PLAYER_IP as usize][river].plan.programs.len();
+        let boards = tables.boards.len();
+        let roots = 4 * lines * boards * tables.stride[PLAYER_IP as usize];
+        let hands = 2 * boards * tables.stride[0].max(tables.stride[1]);
+        if roots.max(hands) as u64 > self.spare_vram()? {
+            return Ok(None);
+        }
+        let merged = self.merge_strategies(game);
+        match merged.and_then(|()| self.device.alloc(roots)) {
+            Ok(roots) => Ok(Some(roots)),
+            Err(GpuError::OutOfMemory { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Does on the device what [`merge`] does to the strategies that go to the game: the values must
+    /// be those of the same strategies.
+    fn merge_strategies(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        let Some(merged) = self.merged.as_ref().filter(|merged| !merged.is_empty()) else {
+            return Ok(());
+        };
+        let (kernel, element) = if self.compressed {
+            (Kernel::MergeI16, 2)
+        } else {
+            (Kernel::MergeF32, 4)
+        };
+        for (street, player) in self
+            .streets
+            .iter()
+            .flat_map(|street| [(street, 0), (street, 1)])
+        {
+            let (tables, stride) = (&street.tables, street.tables.stride[player]);
+            let nodes = street.nodes.iter().filter_map(|node| match &node.kind {
+                Kind::Action {
+                    player: p,
+                    children,
+                } if *p == player => Some((node, children.len())),
+                _ => None,
+            });
+            let nodes: Vec<_> = nodes.collect();
+            let Some((any, _)) = nodes.first() else {
+                continue;
+            };
+            // The first hand of those that play the same, for each one on each board.
+            let mut first = vec![0u16; tables.boards.len() * stride];
+            into_par_chunks(&mut first, stride).for_each(|(board, first)| {
+                first.iter_mut().zip(0..).for_each(|(x, i)| *x = i);
+                let mut place = vec![None; self.hands(player)];
+                for (&hand, i) in tables.order_of(board, player).iter().zip(0..) {
+                    place[hand as usize] = Some(i);
+                }
+                let node = game.node_arena[any.arena[board] as usize].lock();
+                for &(hand, other) in merged.repeated(&node, player) {
+                    let places = (place[hand as usize], place[other as usize]);
+                    if let (Some(hand), Some(other)) = places {
+                        first[hand as usize] = other;
+                    }
+                }
+            });
+            let first = self.device.upload_new(&first)?;
+            for (node, actions) in nodes {
+                let params = Params {
+                    strat: self.strat.ptr() + element * node.store,
+                    same_own: first.ptr(),
+                    n_nodes: actions as u32,
+                    sp: stride as u32,
+                    ..Default::default()
+                };
+                self.launch(&Launch {
+                    kernel,
+                    params: &params,
+                    blocks: tables.boards.len(),
+                    threads: threads_for(stride),
+                    shared: 0,
+                    constants: None,
+                })?;
+            }
+            // `first` is in use until then.
+            self.device.sync()?;
+        }
+        Ok(())
+    }
+
+    fn copy_solution(&mut self, game: &PostFlopGame, roots: &Buffer) -> Result<(), GpuError> {
+        for own in 0..2 {
+            // The values of the actions go where the regrets are.
+            self.traverse(own, Mode::Save { roots: roots.ptr() })?;
+            for i in 0..self.streets.len() {
+                if self.streets[i].tables.street < 2 {
+                    self.copy_street(game, own, i)?;
+                }
+            }
+        }
+        self.copy_river_roots(game, roots)?;
+        self.copy_strategies(game)?;
+        self.copy_values(game)
+    }
+
+    fn copy_strategies(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        if self.compressed {
+            let scale = self.strat_total.map(|total| total as f32);
+            self.copy(game, &self.strat, |row, node, values, same| {
+                row.write(values, node.strategy_compressed_mut(), same);
+                node.set_strategy_scale(scale[row.player]);
+            })
+        } else {
+            self.copy(game, &self.strat, |row, node, values, same| {
+                row.write(values, node.strategy_mut(), same);
+            })
+        }
+    }
+
+    /// The values of the actions, after [`Mode::Save`].
+    fn copy_values(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        let unit = self.save_unit().recip();
+        if self.compressed {
+            let scales = self.scales()?;
+            self.copy(game, &self.regret, |row, node, values, same| {
+                row.write(values, node.cfvalues_compressed_mut(), same);
+                // The largest is that of the whole row, with the padding.
+                let scale = row
+                    .scales(&scales, row.seen)
+                    .iter()
+                    .copied()
+                    .fold(0.0, f32::max);
+                node.set_cfvalue_scale(scale * unit);
+            })
+        } else {
+            self.copy(game, &self.regret, |row, node, values, same| {
+                row.write(values, node.cfvalues_mut(), same);
+                node.cfvalues_mut().iter_mut().for_each(|x| *x *= unit);
+            })
+        }
+    }
+
+    fn copy_regrets(&self, game: &PostFlopGame) -> Result<(), GpuError> {
+        if self.compressed {
+            let scales = self.scales()?;
+            self.copy(game, &self.regret, |row, node, values: &[i16], same| {
+                // The CPU has a single scale.
+                let scales = row.scales(&scales, row.order.len());
+                let whole = scales.iter().copied().fold(0.0, f32::max);
+                let chunks = values.chunks(CHUNK * row.actions).zip(scales);
+                let values = chunks.flat_map(|(chunk, &scale)| {
+                    let ratio = if whole > 0.0 { scale / whole } else { 0.0 };
+                    chunk
+                        .iter()
+                        .map(move |&x| (x as f32 * ratio).round() as i16)
+                });
+                let values: Vec<_> = values.collect();
+                row.write(&values, node.regrets_compressed_mut(), same);
+                node.set_regret_scale(whole);
+            })
+        } else {
+            self.copy(game, &self.regret, |row, node, values, same| {
+                row.write(values, node.regrets_mut(), same);
+            })
+        }
+    }
+
+    fn scales(&self) -> Result<Vec<f32>, GpuError> {
+        let mut scales = vec![0.0; self.rscale.bytes() / 4];
+        self.device.download(&self.rscale, 0, &mut scales)?;
+        Ok(scales)
+    }
+
+    /// Hands `f` each row of `from`, with its node and the hands that play the same there, as for
+    /// [`merge`].
+    fn copy<T: Pod>(
+        &self,
+        game: &PostFlopGame,
+        from: &Buffer,
+        f: impl Fn(&Row, &mut PostFlopNode, &[T], &[(u16, u16)]) + Sync + Send,
+    ) -> Result<(), GpuError> {
+        let rows = self.nodes().flatten();
+        let rows = parts::<T, _>(rows.map(|row| (row.at(), row.len(), row)));
+        self.device.stream(from, rows, |rows, values: &[T]| {
+            into_par_iter(0..rows.len()).for_each(|i| {
+                let (at, row) = &rows[i];
+                let mut node = game.node_arena[row.arena() as usize].lock();
+                let same = self.same(&node, row.player);
+                f(row, &mut node, &values[at.clone()], same);
+            });
+        })
+    }
+
+    /// Hands of `player` that play the same as an earlier one at `node`, with that one.
+    fn same(&self, node: &PostFlopNode, player: usize) -> &[(u16, u16)] {
+        let merged = self.merged.as_ref();
+        merged.map_or(&[], |merged| merged.repeated(node, player))
+    }
+
+    /// The values of the chance nodes of the flop or turn, and of its first nodes, for `own`.
+    fn copy_street(&self, game: &PostFlopGame, own: usize, i: usize) -> Result<(), GpuError> {
+        let (street, plan) = (&self.streets[i], &self.passes[own][i].plan);
+        let (boards, stride) = (street.tables.boards.len(), street.tables.stride[own]);
+        let mut values = vec![0f32; plan.cfv_slots as usize * boards * stride];
+        self.device.download(&self.vectors[i].cfv, 0, &mut values)?;
+
+        let mut nodes = Vec::new();
+        for (node, slot) in street.nodes.iter().zip(&plan.cfv) {
+            if let Kind::Chance = node.kind {
+                nodes.push((node, Whole::Chance, std::slice::from_ref(slot)));
+            }
+        }
+        if own == PLAYER_IP as usize {
+            for (line, desc) in street.lines.iter().zip(&plan.lines) {
+                let slots = &plan.slots[desc.slots as usize..][..desc.nslots as usize];
+                nodes.push((&street.nodes[line.root], Whole::InPosition, slots));
+            }
+        }
+        into_par_iter(0..nodes.len() * boards).for_each(|i| {
+            let ((node, whole, slots), board) = (nodes[i / boards], i % boards);
+            let node = &mut game.node_arena[node.arena[board] as usize].lock();
+            let order = street.tables.order_of(board, own);
+            self.keep(node, own, whole, order, |hand| {
+                let at = |&slot: &u32| (slot as usize * boards + board) * stride + hand;
+                slots.iter().map(|slot| values[at(slot)]).sum()
+            });
+        });
+        Ok(())
+    }
+
+    /// The values of the first nodes of the river for the player in position.
+    fn copy_river_roots(&self, game: &PostFlopGame, roots: &Buffer) -> Result<(), GpuError> {
+        let (own, river) = (PLAYER_IP as usize, self.streets.len() - 1);
+        let street = &self.streets[river];
+        let (boards, stride) = (street.tables.boards.len(), street.tables.stride[own]);
+        let lines = &self.passes[own][river].plan.programs;
+        let nodes = lines.iter().map(|line| &street.nodes[line.root]);
+        let vectors = nodes.flat_map(|node| (0..boards).map(move |board| (node, board)));
+        let vectors = vectors.enumerate().map(|(i, x)| (i * stride, stride, x));
+        self.device.stream(
+            roots,
+            parts::<f32, _>(vectors),
+            |vectors, values: &[f32]| {
+                into_par_iter(0..vectors.len()).for_each(|i| {
+                    let (at, (node, board)) = &vectors[i];
+                    let node = &mut game.node_arena[node.arena[*board] as usize].lock();
+                    let order = street.tables.order_of(*board, own);
+                    self.keep(node, own, Whole::InPosition, order, |hand| {
+                        values[at.start + hand]
+                    });
+                });
+            },
+        )
+    }
+
+    /// Stores a value per hand, if the CPU has it for this node and player. `value` takes the
+    /// position in `order`, after [`Mode::Save`].
+    fn keep(
+        &self,
+        node: &mut PostFlopNode,
+        player: usize,
+        whole: Whole,
+        order: &[u16],
+        value: impl Fn(usize) -> f32,
+    ) {
+        let wanted = match whole {
+            Whole::Chance => node.cfvalue_storage_player() == Some(player),
+            Whole::InPosition => node.has_cfvalues_ip(),
+        };
+        if !wanted {
+            return;
+        }
+        let mut values = vec![0.0; self.hands(player)];
+        for (i, &hand) in order.iter().enumerate() {
+            values[hand as usize] = value(i) / self.save_unit();
+        }
+        merge(&mut values, self.same(node, player));
+        match (whole, self.compressed) {
+            (Whole::Chance, true) => {
+                let scale = encode_signed_slice(node.cfvalues_chance_compressed_mut(), &values);
+                node.set_cfvalue_chance_scale(scale);
+            }
+            (Whole::Chance, false) => node.cfvalues_chance_mut().copy_from_slice(&values),
+            (Whole::InPosition, true) => {
+                let scale = encode_signed_slice(node.cfvalues_ip_compressed_mut(), &values);
+                node.set_cfvalue_ip_scale(scale);
+            }
+            (Whole::InPosition, false) => node.cfvalues_ip_mut().copy_from_slice(&values),
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn into_par_chunks<T: Send>(
+    data: &mut [T],
+    size: usize,
+) -> impl IndexedParallelIterator<Item = (usize, &mut [T])> {
+    data.par_chunks_mut(size).enumerate()
+}
+
+#[cfg(not(feature = "rayon"))]
+fn into_par_chunks<T>(data: &mut [T], size: usize) -> impl Iterator<Item = (usize, &mut [T])> {
+    data.chunks_mut(size).enumerate()
+}

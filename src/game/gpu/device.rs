@@ -1,11 +1,15 @@
 //! Where the kernels run: a CUDA device, or the host build of the same kernels (tests).
 
 use super::abi::*;
-use super::cuda::Cuda;
+use super::cuda::{Cuda, STAGING};
 use super::GpuError;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// Most bytes of a part of [`Device::stream`]. The tests have games of a few of them.
+pub(super) const PART: usize = if cfg!(test) { 128 << 10 } else { STAGING / 2 };
 
 pub(super) enum Device {
     Cuda(Arc<Cuda>),
@@ -86,6 +90,15 @@ thread_local! {
     static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Downloads of this thread that work before the device fails.
     pub static DOWNLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cfg(test)]
+fn count_download() -> Result<(), GpuError> {
+    match DOWNLOADS.get() {
+        0 => return Err(GpuError::Device("a failure of the test".into())),
+        left => DOWNLOADS.set(left - 1),
+    }
+    Ok(())
 }
 
 /// Device memory that this thread has allocated since it began.
@@ -196,10 +209,7 @@ impl Device {
             return Ok(());
         }
         #[cfg(test)]
-        match DOWNLOADS.get() {
-            0 => return Err(GpuError::Device("a failure of the test".into())),
-            left => DOWNLOADS.set(left - 1),
-        }
+        count_download()?;
         match self {
             Device::Cuda(cuda) => cuda.download(data.as_mut_ptr() as *mut c_void, at, bytes),
             #[cfg(feature = "gpu-host")]
@@ -211,6 +221,40 @@ impl Device {
                         bytes,
                     )
                 };
+                Ok(())
+            }
+        }
+    }
+
+    /// Hands `f` each range of `parts`, in elements of `buffer` and up to [`PART`] bytes long, while
+    /// the next one is on its way.
+    pub fn stream<T: Pod, P>(
+        &self,
+        buffer: &Buffer,
+        parts: impl Iterator<Item = (Range<usize>, P)>,
+        mut f: impl FnMut(P, &[T]),
+    ) -> Result<(), GpuError> {
+        let parts = parts.map(|(part, with)| (range::<T>(buffer, part.start, part.len()), with));
+        match self {
+            Device::Cuda(cuda) => cuda.stream(parts, |with, data, bytes| {
+                #[cfg(test)]
+                count_download()?;
+                let len = bytes / std::mem::size_of::<T>();
+                f(with, unsafe {
+                    std::slice::from_raw_parts(data as *const T, len)
+                });
+                Ok(())
+            }),
+            #[cfg(feature = "gpu-host")]
+            Device::Host(_) => {
+                for ((at, bytes), with) in parts {
+                    #[cfg(test)]
+                    count_download()?;
+                    let len = bytes / std::mem::size_of::<T>();
+                    f(with, unsafe {
+                        std::slice::from_raw_parts(at as *const T, len)
+                    });
+                }
                 Ok(())
             }
         }

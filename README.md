@@ -94,7 +94,8 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
   It significantly reduces the number of calls of the default allocator, so it is recommended to use this feature when the default allocator is not so efficient.
   Note that this feature assumes that, at most, only one instance of `PostFlopGame` is available when solving in a program.
   Disabled by default.
-- `gpu`: Solves on an NVIDIA GPU (RTX 30 or newer, driver 575 or newer).
+- `gpu`: Solves on an NVIDIA GPU: RTX 50 with driver 580 or newer, or RTX 30 and 40 with a driver of
+  CUDA 13.5 or newer.
   The driver is opened at run time, so the program also runs without it.
   See [GPU](#gpu).
   Disabled by default.
@@ -111,19 +112,23 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
 ## GPU
 
 `gpu::solve_with_result_gpu` is `solve_with_result` on the GPU, and `gpu::GpuSolver` gives the
-iterations one by one. They do the updates of the CPU solver in the same order, so they reach the same
-strategy up to rounding: with or without compression, and with ICM, rake, bubble factors and locked
-nodes. Milliseconds per iteration with compression:
+iterations one by one; its `finalize` ends the solve with the final values of the GPU. They do the
+updates of the CPU solver in the same order, so they reach the same strategy up to rounding: with or
+without compression, and with ICM, rake, bubble factors and locked nodes. Milliseconds per iteration
+with compression, on two machines:
 
-| Spot of `gpu_bench` | Game on the CPU | Xeon 6975P-C, 8 threads | RTX PRO 4500 Blackwell |
-|---|---|---|---|
-| `full`: flop, whole ranges | 2.44 GiB | 715 | 12.3 |
-| `srp`: flop, single raised pot | 4.10 GiB | 1178 | 22.4 |
-| `medium`: flop, short ranges | 32 MiB | 7.2 | 0.37 |
-| `turn` | under 5 MiB | 0.16 | 0.11 |
-| `river` | under 5 MiB | 0.005 | 0.066 |
+| Spot of `gpu_bench` | Game on the CPU | Ryzen 5 5600X | RTX 5060 Ti | Xeon 6975P-C, 8 threads | RTX PRO 4500 Blackwell |
+|---|---|---|---|---|---|
+| `full`: flop, whole ranges | 2.44 GiB | 749 | 20.4 | 715 | 12.3 |
+| `srp`: flop, single raised pot | 4.10 GiB | 1229 | 35.8 | 1178 | 22.4 |
+| `medium`: flop, short ranges | 32 MiB | 8.3 | 0.46 | 7.2 | 0.37 |
+| `turn` | under 5 MiB | 0.13 | 0.08 | 0.16 | 0.11 |
+| `river` | under 5 MiB | 0.005 | 0.043 | 0.005 | 0.066 |
 
-- A small game is faster on the CPU, and starting the GPU takes about 0.2 s.
+- Besides the iterations, a solve on the RTX 5060 Ti takes about 0.45 s in `full`, 0.7 s in `srp` and
+  0.02 s in `medium`, most of it to store the strategy and the values in the game.
+- A small game is faster on the CPU, and starting the GPU takes some 0.15 s more. In a program that
+  solves again and again, `gpu::set_gpu_idle_time` leaves it open for the next solve.
 - The game must fit in the memory of the GPU, where it takes about the same as on the CPU:
   `gpu::vram_required` tells how much. `GpuConfig` limits it, and leaves 1 GiB free by default.
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river
@@ -137,7 +142,8 @@ nodes. Milliseconds per iteration with compression:
   `gpu/*.cu` or `gpu/*.h`, run `gpu/build.sh`, which needs `nvcc`.
 - Two long solves do not go step by step together: discounted CFR has sudden setbacks (the
   exploitability jumps and then falls again), and the rounding decides at which iteration. Over 60
-  random flops, the exploitability after 200 iterations was on average the same (ratio 1.01).
+  random flops, the exploitability after 200 iterations was on average the same (ratio 1.01). Both
+  have as many setbacks, some of them of 10 times or more.
 - `cargo test --features gpu-host --lib gpu::` compiles the kernels for the CPU and compares every half
   iteration with the CPU solver. With `PFS_TEST_GPU=1` it uses the GPU.
 

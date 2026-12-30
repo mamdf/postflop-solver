@@ -6,6 +6,7 @@
 //! then solves it on the CPU.
 
 mod abi;
+mod commit;
 mod cuda;
 mod device;
 mod engine;
@@ -15,6 +16,7 @@ mod locks;
 mod plan;
 mod river;
 mod tables;
+mod transfer;
 
 #[cfg(all(test, feature = "gpu-host"))]
 mod tests;
@@ -23,9 +25,9 @@ pub use engine::{vram_required, GpuSolver};
 
 use super::*;
 use crate::solver::SolveResult;
-use crate::utility::finalize;
 use device::Device;
 use std::fmt;
+use std::time::Duration;
 
 /// Limits and tuning of a GPU solve.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +117,15 @@ pub fn gpu_info(config: &GpuConfig) -> Result<GpuInfo, GpuError> {
     })
 }
 
+/// Keeps each GPU open for `idle` after the last solver on it goes away, for the whole process. The
+/// next solve then starts about 0.1 s sooner, and meanwhile the process holds some 130 MiB of its
+/// memory. By default it is closed at once.
+///
+/// For a program that solves again and again, such as a server.
+pub fn set_gpu_idle_time(idle: Duration) {
+    cuda::Cuda::set_idle_time(idle);
+}
+
 fn open(config: &GpuConfig) -> Result<Device, GpuError> {
     #[cfg(feature = "gpu-host")]
     if config.host {
@@ -168,9 +179,7 @@ pub fn solve_with_result_gpu(
             }
         }
     }
-    solver.write_back(game, false)?;
-    drop(solver);
-    finalize(game);
+    solver.finalize(game)?;
     Ok(SolveResult {
         exploitability,
         num_iterations,

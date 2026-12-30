@@ -160,8 +160,22 @@ impl PostFlopGame {
         action_tree: ActionTree,
         isomorphism: bool,
     ) -> Result<Self, String> {
+        Self::with_config_checked(card_config, action_tree, isomorphism, |_| Ok(()))
+    }
+
+    /// Like [`with_config_isomorphism`], but first calls `check` with what the game will store. If
+    /// that gives an error, the game is not built. The tree of a game that does not fit in the
+    /// memory can take GiB on its own, and this refuses it before.
+    ///
+    /// [`with_config_isomorphism`]: #method.with_config_isomorphism
+    pub fn with_config_checked(
+        card_config: CardConfig,
+        action_tree: ActionTree,
+        isomorphism: bool,
+        check: impl FnOnce(StorageCounts) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let mut game = Self::new();
-        game.update_config_isomorphism(card_config, action_tree, isomorphism)?;
+        game.configure(card_config, action_tree, isomorphism, check)?;
         Ok(game)
     }
 
@@ -185,6 +199,16 @@ impl PostFlopGame {
         action_tree: ActionTree,
         isomorphism: bool,
     ) -> Result<(), String> {
+        self.configure(card_config, action_tree, isomorphism, |_| Ok(()))
+    }
+
+    fn configure(
+        &mut self,
+        card_config: CardConfig,
+        action_tree: ActionTree,
+        isomorphism: bool,
+        check: impl FnOnce(StorageCounts) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.isomorphism_disabled = !isomorphism;
         self.state = State::ConfigError;
 
@@ -202,9 +226,12 @@ impl PostFlopGame {
 
         self.check_card_config()?;
         self.init_card_fields();
+        let counts = self.count_storage();
+        check(counts)?;
         self.init_root()?;
 
         self.state = State::TreeBuilt;
+        debug_assert_eq!(counts, self.storage_counts());
 
         self.init_interpreter();
         self.reset_bunching_effect();
@@ -707,27 +734,12 @@ impl PostFlopGame {
         Ok(())
     }
 
-    /// Makes the system give the memory of the storage now. A solve on the GPU fills it only at the
-    /// end, and until then other processes would count it as free.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn touch_storage(&self) {
-        const PAGE: usize = 4096;
-        for storage in self.storage() {
-            // As an address, because threads do not share pointers.
-            let start = storage.as_ptr() as usize;
-            into_par_iter(0..storage.len().div_ceil(PAGE)).for_each(|page| {
-                let at = (start + page * PAGE) as *mut u8;
-                unsafe { at.write_volatile(at.read_volatile()) };
-            });
-        }
-    }
-
     fn storage_bytes(&self) -> u64 {
         let storage = self.storage();
         storage.iter().map(|x| x.len() as u64).sum()
     }
 
-    fn storage(&self) -> [&Vec<u8>; 4] {
+    pub(super) fn storage(&self) -> [&Vec<u8>; 4] {
         [
             &self.storage1,
             &self.storage2,
@@ -1214,10 +1226,9 @@ impl PostFlopGame {
         terminal_icm_values(&stacks, &config.payouts)
     }
 
-    /// Counts the number of nodes in the game tree.
-    #[inline]
-    fn count_num_nodes(&self) -> [u64; 3] {
-        let (turn_coef, river_coef) = match (self.card_config.turn, self.card_config.river) {
+    /// Boards of the turn and of the river: those of each node of the action tree there.
+    fn num_boards(&self) -> [u64; 2] {
+        let boards = match (self.card_config.turn, self.card_config.river) {
             (NOT_DEALT, _) => {
                 let mut river_coef = 0;
                 let flop = self.card_config.flop;
@@ -1234,14 +1245,60 @@ impl PostFlopGame {
             (turn, NOT_DEALT) => (1, 48 - self.isomorphism_card_river[turn as usize & 3].len()),
             _ => (0, 1),
         };
+        [boards.0 as u64, boards.1 as u64]
+    }
 
+    /// Counts the number of nodes in the game tree.
+    #[inline]
+    fn count_num_nodes(&self) -> [u64; 3] {
+        let [turn_coef, river_coef] = self.num_boards();
         let num_action_nodes = count_num_action_nodes(&self.action_root.lock());
 
         [
             num_action_nodes[0],
-            num_action_nodes[1] * turn_coef as u64,
-            num_action_nodes[2] * river_coef as u64,
+            num_action_nodes[1] * turn_coef,
+            num_action_nodes[2] * river_coef,
         ]
+    }
+
+    /// What [`storage_counts`](Self::storage_counts) will give once the game tree is built.
+    fn count_storage(&self) -> StorageCounts {
+        let mut counts = StorageCounts::default();
+        let [turns, rivers] = self.num_boards();
+        let boards = [1, turns, rivers];
+        self.count_storage_recursive(&self.action_root.lock(), boards, true, &mut counts);
+        counts
+    }
+
+    /// `boards`: those of each street. `first`: the node begins a street.
+    fn count_storage_recursive(
+        &self,
+        node: &ActionTreeNode,
+        boards: [u64; 3],
+        first: bool,
+        counts: &mut StorageCounts,
+    ) {
+        let hands = |player: u8| self.num_private_hands(player as usize) as u64;
+        let here = boards[node.board_state as usize];
+        if node.is_terminal() {
+            return;
+        }
+        if node.is_chance() {
+            // `PostFlopNode::cfvalue_storage_player`
+            match node.player & PLAYER_MASK {
+                PLAYER_OOP => counts.num_storage_chance += here * hands(PLAYER_IP),
+                PLAYER_IP => counts.num_storage_chance += here * hands(PLAYER_OOP),
+                _ => {}
+            }
+        } else {
+            counts.num_storage += here * node.children.len() as u64 * hands(node.player);
+            if first {
+                counts.num_storage_ip += here * hands(PLAYER_IP);
+            }
+        }
+        for child in &node.children {
+            self.count_storage_recursive(&child.lock(), boards, node.is_chance(), counts);
+        }
     }
 
     /// Computes the memory usage of this struct.
