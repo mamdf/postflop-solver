@@ -736,8 +736,13 @@ impl GpuSolver {
                 (program.boards, program.lines, program.ops);
             self.launch(&Launch {
                 kernel: match self.kernel_of(mode, RIVER) {
-                    Kernel::RiverSolveI16 if general => Kernel::RiverGeneralI16,
-                    Kernel::RiverSolveF32 if general => Kernel::RiverGeneralF32,
+                    // Their `keep` of 1 changes nothing.
+                    Kernel::RiverSolveI16 | Kernel::RiverRegretsI16 if general => {
+                        Kernel::RiverGeneralI16
+                    }
+                    Kernel::RiverSolveF32 | Kernel::RiverRegretsF32 if general => {
+                        Kernel::RiverGeneralF32
+                    }
                     kernel => kernel,
                 },
                 params: &params,
@@ -813,6 +818,11 @@ impl GpuSolver {
     fn kernel_of(&self, mode: Mode, phase: usize) -> Kernel {
         use Kernel::*;
         let [i16, f32] = match mode {
+            // `keep` and `gain` would leave the average as it is.
+            Mode::Solve { gain, .. } if gain == 0.0 => [
+                [FwdI16, OwnRegretsI16, RiverRegretsI16],
+                [FwdF32, OwnRegretsF32, RiverRegretsF32],
+            ],
             Mode::Solve { .. } => [
                 [FwdI16, OwnSolveI16, RiverSolveI16],
                 [FwdF32, OwnSolveF32, RiverSolveF32],
