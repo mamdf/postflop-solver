@@ -86,10 +86,7 @@ FN u32 opaque(u32 x) {
 FN u32 bits(float a) { return __float_as_uint(a); }
 
 // Asks for a word of the video memory that will be read later, so that it is in the L2 cache by then.
-FN void touch(u64 address) {
-    u32 x;
-    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(x) : "l"(address));
-}
+FN void touch(u64 address) { asm volatile("prefetch.global.L2 [%0];" :: "l"(address)); }
 
 // Sum over the block. `tmp` holds a word per warp and must be free from the previous `SYNC` to the
 // next one. Blocks have at most 16 warps, so each half of a warp can reduce over them.

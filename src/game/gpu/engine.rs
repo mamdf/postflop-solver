@@ -115,7 +115,7 @@ struct Split {
 
 impl Split {
     fn new(pass: &mut StreetPass, blocks: usize, cards: usize) -> Self {
-        let lines = pass.lines.len().max(1);
+        let lines = pass.programs.len().max(1);
         // The lines of a group share the tables of a board, and the cards of a part share the sum
         // of their values.
         let groups = (blocks as f64 * lines as f64 / cards as f64).sqrt() * 0.5;
