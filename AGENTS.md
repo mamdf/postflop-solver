@@ -35,7 +35,7 @@ read `docs/discount-schedule.md`: how it was measured, and what was tried and di
 `src/solver.rs` in the same order: change both together.
 
 - After changing `gpu/*.cu` or `gpu/*.h`, commit the `gpu/kernels.fatbin` of `gpu/build.sh` (needs `nvcc`).
-  NVIDIA documents that 12.8 to 13.0 can miscompile for Blackwell; the committed ones are of 13.5.
+  NVIDIA documents that 12.8 to 13.2 Update 1 can miscompile; the committed ones are of 13.5.
 - Parity tests, without a GPU: `cargo test --features gpu-host --lib gpu::` with the caps of
   `just test-agent`. On a real one: the same with `PFS_TEST_GPU=1`. Run them on a real Blackwell
   after building the kernels again.

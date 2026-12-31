@@ -119,21 +119,22 @@ with compression, on two machines:
 
 | Spot of `gpu_bench` | Game on the CPU | Ryzen 5 5600X | RTX 5060 Ti | Xeon 6975P-C, 8 threads | RTX PRO 4500 Blackwell |
 |---|---|---|---|---|---|
-| `full`: flop, whole ranges | 2.44 GiB | 749 | 20.4 | 715 | 12.6 |
-| `srp`: flop, single raised pot | 4.10 GiB | 1229 | 35.8 | 1178 | 24.0 |
+| `full`: flop, whole ranges | 2.44 GiB | 749 | 18.9 | 715 | 12.6 |
+| `srp`: flop, single raised pot | 4.10 GiB | 1229 | 35.2 | 1178 | 24.0 |
 | `medium`: flop, short ranges | 32 MiB | 8.3 | 0.46 | 7.2 | 0.37 |
 | `turn` | under 5 MiB | 0.13 | 0.08 | 0.16 | 0.11 |
 | `river` | under 5 MiB | 0.005 | 0.043 | 0.005 | 0.067 |
 
-- The column of the RTX PRO 4500 is of 2026-12-31 and the others are older. Since then the games that
-  merge suits, such as `srp`, take 5 to 6% more per iteration, to keep the merged hands equal. Those
-  with wide ranges of different length and many bet sizes take less, up to 24%.
+- `full` and `srp` on the RTX 5060 Ti are of 2026-12-31. So is the column of the RTX PRO 4500, but from
+  before the GPU stored one action less of the average, which made the iterations of the RTX 5060 Ti
+  4 to 12% shorter. The rest is older.
 - Besides the iterations, a solve on the RTX 5060 Ti takes about 0.45 s in `full`, 0.7 s in `srp` and
   0.02 s in `medium`, most of it to store the strategy and the values in the game.
 - A small game is faster on the CPU, and starting the GPU takes some 0.15 s more. In a program that
   solves again and again, `gpu::set_gpu_idle_time` leaves it open for the next solve.
-- The game must fit in the memory of the GPU, where it takes about the same as on the CPU:
-  `gpu::vram_required` tells how much. `GpuConfig` limits it, and leaves 1 GiB free by default.
+- The game must fit in the memory of the GPU, where it takes about the same as on the CPU, or some 20%
+  less with compression: `gpu::vram_required` tells how much. `GpuConfig` limits it, and leaves 1 GiB
+  free by default.
 - Not on the GPU: the bunching effect, trees that are not the same on every turn or river
   (`remove_lines`), and, when somebody can be all-in before the river, locks that play the suits
   merged by isomorphism in different ways. They give an error and leave the game ready for the CPU.

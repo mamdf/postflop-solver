@@ -71,11 +71,14 @@ FN const float* lock_row(const Params& p, i32 lock, u32 board) {
     return row == ~0ull ? nullptr : ptr<float>(p.lock_data) + row;
 }
 
+// Actions whose strategy sums are stored (see `Params::strat`).
+FN constexpr u32 sum_rows(bool f32, u32 na) { return f32 || na < 2 ? na : na - 1; }
+
 FN Node node_at(const Params& p, const NodeDesc& d, u32 board, u32 stride, bool f32) {
     Node n;
-    const u64 at = (d.store + (u64)board * (d.na * stride)) * (f32 ? 4 : 2);
-    n.regret = p.regret + at;
-    n.strat = p.strat + at;
+    const u32 size = f32 ? 4 : 2;
+    n.regret = p.regret + (d.store + (u64)board * (d.na * stride)) * size;
+    n.strat = p.strat + (d.sums + (u64)board * (sum_rows(f32, d.na) * stride)) * size;
     n.scale = p.rscale + 4 * (d.scale + (u64)board * ((stride + PFS_CHUNK - 1) / PFS_CHUNK));
     n.lock = lock_row(p, d.lock, board);
     set_payoffs(n, d);
@@ -146,22 +149,23 @@ FN void store_words(u32* to, const u32* from) {
 }
 
 // Regrets or strategy sums of a node for a thread's hands: those of the first two hands, by action,
-// and then those of the other two. With an unknown number of actions they stay in memory.
-template <bool F32, u32 N>
+// and then those of the other two. `M` of the `N` actions are stored. With an unknown number of
+// actions they stay in memory.
+template <bool F32, u32 N, u32 M = N>
 struct Row {
-    static constexpr u32 WORDS = 2 * N * sizeof(Pair<F32>) / 4;
-    Pair<F32> held[2 * N];
+    static constexpr u32 WORDS = 2 * M * sizeof(Pair<F32>) / 4;
+    Pair<F32> held[2 * M];
     METHOD void load(u64 base, u32 t, u32) {
         load_words<WORDS>(reinterpret_cast<u32*>(held), ptr<u32>(base) + t * WORDS);
     }
     METHOD void store(u64 base, u32 t, u32) {
         store_words<WORDS>(mptr<u32>(base) + t * WORDS, reinterpret_cast<const u32*>(held));
     }
-    METHOD Pair<F32> get(u32 h, u32 a) const { return held[h * N + a]; }
-    METHOD void put(u32 h, u32 a, const Pair<F32>& x) { held[h * N + a] = x; }
+    METHOD Pair<F32> get(u32 h, u32 a) const { return held[h * M + a]; }
+    METHOD void put(u32 h, u32 a, const Pair<F32>& x) { held[h * M + a] = x; }
 };
 template <bool F32>
-struct Row<F32, 0> {
+struct Row<F32, 0, 0> {
     Pair<F32>* at;
     u32 na;
     METHOD void load(u64 base, u32 t, u32 n) {
@@ -173,6 +177,59 @@ struct Row<F32, 0> {
     METHOD void put(u32 h, u32 a, const Pair<F32>& x) { at[h * na + a] = x; }
 };
 
+// What the sums of two hands leave for the last action. Each one was rounded, so they can add up to a
+// little more than the total.
+struct Rest {
+    u32 used[2];
+    METHOD Rest() : used{0, 0} {}
+    METHOD void add(const Pair<false>& x) {
+        used[0] += x.q & 0xffff;
+        used[1] += x.q >> 16;
+    }
+    METHOD Pair<false> left(u32 total) const {
+        const u32 lo = total - (used[0] < total ? used[0] : total);
+        const u32 hi = total - (used[1] < total ? used[1] : total);
+        return {lo | hi << 16};
+    }
+};
+
+// A row that can also be of the average strategy, with all its actions.
+template <bool F32, u32 N>
+struct FullRow : Row<F32, N> {
+    METHOD void load_sums(u64 base, u32 t, u32 na, u32) { this->load(base, t, na); }
+};
+template <u32 N>
+struct FullRow<false, N> : Row<false, N> {
+    METHOD void load_sums(u64 base, u32 t, u32, u32 total) {
+        Row<false, N, N - 1> row;
+        row.load(base, t, N - 1);
+        UNROLL_ALL
+        for (u32 h = 0; h < 2; h++) {
+            Rest rest;
+            UNROLL_ALL
+            for (u32 a = 0; a < N - 1; a++) {
+                rest.add(row.get(h, a));
+                this->put(h, a, row.get(h, a));
+            }
+            this->put(h, N - 1, rest.left(total));
+        }
+    }
+};
+template <>
+struct FullRow<false, 0> : Row<false, 0> {
+    u32 total;
+    METHOD void load_sums(u64 base, u32 t, u32 n, u32 sum) {
+        load(base, t, sum_rows(false, n));
+        total = sum;
+    }
+    METHOD Pair<false> get(u32 h, u32 a) const {
+        if (a < na) return at[h * na + a];
+        Rest rest;
+        for (u32 i = 0; i < na; i++) rest.add(at[h * na + i]);
+        return rest.left(total);
+    }
+};
+
 // Weight of an action from its regret or strategy sum. The floor, the least normal number, makes the
 // strategy uniform when they are all zero. Next to any other weight it gives a reach below
 // `NO_REACH`, which counts as zero.
@@ -181,6 +238,24 @@ FN float weight(float x) { return fmaxf_(x, 1.2e-38f); }
 // The same for 32-bit regrets, which have no least step and need exact zeros: weight of an action
 // given the sum of `fmaxf_(x, 0.f)` over all of them.
 FN float weight32(float x, float sum) { return sum > 0.f ? fmaxf_(x, 0.f) : 1.f; }
+
+// The row that says how a player plays: the regrets, or the average strategy if `AVG`.
+template <bool F32, u32 N, bool AVG>
+struct RowOf {
+    typedef Row<F32, N> type;
+};
+template <bool F32, u32 N>
+struct RowOf<F32, N, true> {
+    typedef FullRow<F32, N> type;
+};
+template <bool F32, u32 N>
+FN void load_row(Row<F32, N>& row, const Node& nd, u32 t, u32 na, u32) {
+    row.load(nd.regret, t, na);
+}
+template <bool F32, u32 N>
+FN void load_row(FullRow<F32, N>& row, const Node& nd, u32 t, u32 na, u32 total) {
+    row.load_sums(nd.strat, t, na, total);
+}
 
 // Table rows of a thread's hands on one board. All but `cards` and `same` are for the river.
 struct Hands {
@@ -386,8 +461,8 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
         PAR(t) {
             fsum[t] = 0;
             if (t < n.so) {
-                Row<F32, N> row;
-                row.load(AVG ? nd.strat : nd.regret, t, na);
+                typename RowOf<F32, N, AVG>::type row;
+                load_row(row, nd, t, na, p.total >> 16);
                 const float unit = ends ? fixed_scale(sum[t] * n.so) : 0.f;
                 const f4 r = reach(t);
                 f4 each, sums;  // `sums` only for 32 bits
@@ -557,7 +632,8 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                  u32 threads) {
     const u32 na = N ? N : nd.na;
     const bool locked = GENERAL && nd.lock;
-    LV<Row<F32, N>> row;
+    const u32 kept = sum_rows(F32, na);
+    LV<typename RowOf<F32, N, MODE != M_SOLVE>::type> row;
     LV<float> rmax, da, db;
 
     auto lock = [&](u32 t, u32 a) {
@@ -577,10 +653,10 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
     PAR(t) {
         rmax[t] = 0.f;
         if (t < used) {
-            Row<F32, N> sums;
-            row[t].load(MODE == M_SOLVE ? nd.regret : nd.strat, t, na);
+            Row<F32, N, sum_rows(F32, N)> sums;
+            load_row(row[t], nd, t, na, p.total & 0xffff);
             if (MODE == M_SOLVE) {
-                sums.load(nd.strat, t, na);
+                sums.load(nd.strat, t, kept);
                 const float unit = F32 ? 1.f : ptr<float>(nd.scale)[t / 32] * (1.f / 32767.f);
                 da[t] = (GENERAL ? p.alpha : p.alpha - p.beta) * unit;
                 db[t] = p.beta * unit;
@@ -621,13 +697,13 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                     for (u32 k = 0; k < 2; k++) {
                         const float q = prob(x, k, l);
                         sum[k] = fma_(q, y.v[2 * h + k], sum[k]);
-                        if (MODE != M_SOLVE) continue;
+                        if (MODE != M_SOLVE || a >= kept) continue;
                         s[k] = fma_(sums.get(h, a).sum(k), p.keep, q * p.gain);
                         if (!F32 && locked && l.v[2 * h + k] >= 0.f) s[k] = 0.f;
                         // Adding 2^23 rounds to an integer and leaves it in the low bits.
                         if (!F32) s[k] += 8388608.f;
                     }
-                    if (MODE != M_SOLVE) continue;
+                    if (MODE != M_SOLVE || a >= kept) continue;
                     Pair<F32> to;
                     pack(to, s[0], s[1]);
                     sums.put(h, a, to);
@@ -644,7 +720,7 @@ FN void own_node(const Params& p, const Node& nd, Acts acts, Value value, u32 us
                         m = fmaxf_(m, fabsf_(regret(t, 2 * h + k, x.regret(k), y.v[2 * h + k], l)));
                 }
             }
-            if (MODE == M_SOLVE) sums.store(nd.strat, t, na);
+            if (MODE == M_SOLVE) sums.store(nd.strat, t, kept);
             rmax[t] = m;
         }
     }
@@ -788,13 +864,20 @@ struct RiverActs {
     }
 };
 
+// Where the strategies of a node are on a board, in bytes from those of board 0.
+template <bool F32>
+FN u64 sums_at(const Params& p, const RiverOp& op, u32 board) {
+    const u32 stride = op.flags & NODE_OWN ? p.sp : p.so;
+    const u32 step = sum_rows(F32, op.na) < op.na ? op.step - stride : op.step;
+    return (u64)(board * step) * (F32 ? 4 : 2);
+}
+
 template <bool F32, int MODE, bool GENERAL>
 FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n, const Shared& sh,
                  LV<Hands>& hands, u32 threads) {
-    const u64 at = (u64)(board * op.step) * (F32 ? 4 : 2);
     Node nd;
-    nd.regret = op.regret + at;
-    nd.strat = op.strat + at;
+    nd.regret = op.regret + (u64)(board * op.step) * (F32 ? 4 : 2);
+    nd.strat = op.strat + sums_at<F32>(p, op, board);
     nd.scale = op.scale + 4 * (board * ((p.sp + PFS_CHUNK - 1) / PFS_CHUNK));
     nd.lock = GENERAL ? lock_row(p, op.lock, board) : nullptr;
     nd.af = op.af;
@@ -847,12 +930,12 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
 template <bool F32, int MODE>
 FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
     const bool own = op.flags & NODE_OWN;
-    const u64 at = (u64)(board * op.step) * (F32 ? 4 : 2);
+    const u64 at = (u64)(board * op.step) * (F32 ? 4 : 2), sums = sums_at<F32>(p, op, board);
+    const u32 row = op.na * (F32 ? 16 : 8), sums_row = sum_rows(F32, op.na) * (F32 ? 16 : 8);
     PAR(t) {
         if (4 * t < (own ? p.sp : p.so)) {
-            const u64 row = at + t * op.na * (F32 ? 16 : 8);
-            if (MODE == M_SOLVE) touch(op.regret + row);
-            if (own ? MODE != M_BEST : MODE != M_SOLVE) touch(op.strat + row);
+            if (MODE == M_SOLVE) touch(op.regret + at + t * row);
+            if (own ? MODE != M_BEST : MODE != M_SOLVE) touch(op.strat + sums + t * sums_row);
             if (!F32 && MODE == M_SOLVE && own && t % 32 == 0)
                 touch(op.scale + 4 * (board * ((p.sp + PFS_CHUNK - 1) / PFS_CHUNK) + t / 32));
         }
@@ -1191,9 +1274,9 @@ FN void chance_backward(const Params& p, u32 block, u32 threads, u32* mem) {
 
 // The strategies of hands that play the same (`MergedSuits` in `src/game/gpu/locks.rs`) differ by a
 // rounding error: gives them all that of the first one. A row of a node per block: the rows begin at
-// `strat`, `n_nodes` is the number of actions, and `same_own` has the first hand of each one. The rows
-// are 16-bit regrets if there is a `rscale`, where their scales begin: those of the two hands can
-// differ.
+// `strat`, `n_nodes` is the number of actions that they have, and `same_own` has the first hand of
+// each one. The rows are 16-bit regrets if there is a `rscale`, where their scales begin: those of
+// the two hands can differ.
 template <class T>
 FN void merge_hands(const Params& p, u32 block, u32 threads, u32*) {
     const u32 na = p.n_nodes;

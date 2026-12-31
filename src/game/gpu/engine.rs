@@ -78,8 +78,8 @@ pub struct GpuSolver {
     pub(super) strat: Buffer,
     pub(super) regret: Buffer,
     pub(super) rscale: Buffer,
-    /// Largest sum that a strategy of each player can have by now: that of the hands that always
-    /// took the same action. 16-bit strategies are fractions of it.
+    /// What the strategy sums of a hand add up to by now, for each player: the same for all of them.
+    /// 16-bit strategies are fractions of it.
     pub(super) strat_total: [f64; 2],
     /// Vectors of the flop and turn. A game that begins on the river has a single entry, for the
     /// chance node that comes before it.
@@ -200,7 +200,7 @@ impl Layout {
             Some(compressed) => compressed,
             None => config.compression,
         };
-        let tree = Tree::build(game)?;
+        let tree = Tree::build(game, compressed)?;
         let mut passes = [Vec::new(), Vec::new()];
         for (own, passes) in passes.iter_mut().enumerate() {
             for street in &tree.streets {
@@ -271,7 +271,7 @@ impl Layout {
         }
 
         let element = if compressed { 2 } else { 4 };
-        let mut bytes = 2 * element * tree.num_elements;
+        let mut bytes = element * (tree.num_elements + tree.num_sums);
         if compressed {
             bytes += 4 * tree.num_scales;
         }
@@ -350,19 +350,20 @@ impl GpuSolver {
         let Tree {
             mut streets,
             num_elements,
+            num_sums,
             num_scales,
         } = tree;
         let d = &device;
         let commit = Commit::new(game);
 
-        let storage = num_elements as usize * if compressed { 2 } else { 4 };
+        let element = if compressed { 2 } else { 4 };
         let scales = if compressed {
             num_scales as usize * 4
         } else {
             0
         };
-        let strat = d.alloc_zeroed(storage)?;
-        let regret = d.alloc_zeroed(storage)?;
+        let strat = d.alloc_zeroed(num_sums as usize * element)?;
+        let regret = d.alloc_zeroed(num_elements as usize * element)?;
         let rscale = d.alloc_zeroed(scales)?;
 
         let mut vectors = Vec::new();
@@ -395,7 +396,7 @@ impl GpuSolver {
         for (own, passes) in passes.into_iter().enumerate() {
             for (i, mut plan) in passes.into_iter().enumerate() {
                 let boards = streets[i].tables.boards.len();
-                let element = if compressed { 2 } else { 4 };
+                let element = element as u64;
                 // The kernels do not apply the probability of the river cards to the reach.
                 let chance = if i > 0 { CHANCE[2] } else { CHANCE[0] };
                 for run in &mut plan.runs {
@@ -411,7 +412,7 @@ impl GpuSolver {
                     let player = if own_node { own } else { own ^ 1 };
                     Place {
                         regret: regret.ptr() + element * step.store,
-                        strat: strat.ptr() + element * step.store,
+                        strat: strat.ptr() + element * step.sums,
                         scale: rscale.ptr() + 4 * step.scale,
                         step: (step.acts.len() * streets[i].tables.stride[player]) as u32,
                     }
@@ -536,6 +537,15 @@ impl GpuSolver {
             self.merge_hands(true)?;
         }
         self.device.sync()
+    }
+
+    /// What the 16-bit strategy sums of a hand add up to.
+    pub(super) fn sums_total(&self, player: usize) -> u32 {
+        if self.strat_total[player] > 0.0 {
+            u16::MAX as u32
+        } else {
+            0
+        }
     }
 
     /// The half of an iteration that updates one player.
@@ -848,6 +858,7 @@ impl GpuSolver {
             so: tables.stride[opp] as u32,
             sp: tables.stride[own] as u32,
             n_cards: tables.num_cards as u32,
+            total: self.sums_total(own) | self.sums_total(opp) << 16,
             player: own as u32,
             chance: CHANCE[if i > 0 { tables.street } else { 0 }],
             ..Default::default()

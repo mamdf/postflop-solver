@@ -49,6 +49,7 @@ unsafe impl Pod for BoardDesc {}
 #[repr(C)]
 pub(super) struct NodeDesc {
     pub store: u64,
+    pub sums: u64,
     pub scale: u32,
     pub reach: u32,
     pub cfv: u32,
@@ -179,7 +180,7 @@ pub(super) struct Params {
     pub c_boards: u32,
     pub c_lines: u32,
     pub c_ops: u32,
-    pub pad: u32,
+    pub total: u32,
     pub cards_own: u64,
     pub cards_opp: u64,
     pub same_own: u64,

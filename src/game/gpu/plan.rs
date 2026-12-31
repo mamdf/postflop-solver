@@ -27,8 +27,9 @@ pub(super) struct TreeNode {
     pub depth: usize,
     /// Arena index per board.
     pub arena: Vec<u32>,
-    /// First element of board 0 in the strategy and regret arrays, and its first scale.
+    /// First element of board 0 in the regret and strategy arrays, and its first scale.
     pub store: u64,
+    pub sums: u64,
     pub scale: u64,
     pub locked: bool,
 }
@@ -47,13 +48,23 @@ pub(super) struct Street {
 
 pub(super) struct Tree {
     pub streets: Vec<Street>,
-    /// Elements of the strategy (and of the regret) array, and scales of each.
+    /// Elements of the regret and of the strategy arrays, and scales of the regrets.
     pub num_elements: u64,
+    pub num_sums: u64,
     pub num_scales: u64,
 }
 
 pub(super) fn chunks(stride: usize) -> usize {
     stride.div_ceil(CHUNK)
+}
+
+/// Actions whose strategy sums are stored, as `sum_rows` in `kernels.cu`.
+pub(super) fn sum_rows(actions: usize, compressed: bool) -> usize {
+    if compressed && actions > 1 {
+        actions - 1
+    } else {
+        actions
+    }
 }
 
 impl Line {
@@ -65,16 +76,17 @@ impl Line {
 }
 
 impl Tree {
-    pub fn build(game: &PostFlopGame) -> Result<Self, GpuError> {
+    pub fn build(game: &PostFlopGame, compressed: bool) -> Result<Self, GpuError> {
         let mut tree = Tree {
             streets: Vec::new(),
             num_elements: 0,
+            num_sums: 0,
             num_scales: 0,
         };
         let mut roots = vec![(usize::MAX, vec![0u32])];
         for tables in build_streets(game) {
             // The arena takes hundreds of MiB: reading it is what takes time.
-            let line = |i: usize| LineTree::read(game, &tables, roots[i].1.clone());
+            let line = |i: usize| LineTree::read(game, &tables, roots[i].1.clone(), compressed);
             let lines: Vec<_> = into_par_iter(0..roots.len()).map(line).collect();
             let mut street = Street {
                 tables,
@@ -105,6 +117,7 @@ impl Tree {
         street.lines.push(Line { root, parent });
         street.nodes.extend(line.nodes.into_iter().map(|mut node| {
             node.store += self.num_elements;
+            node.sums += self.num_sums;
             node.scale += self.num_scales;
             if let Kind::Action { children, .. } = &mut node.kind {
                 children.iter_mut().for_each(|child| *child += root);
@@ -113,6 +126,7 @@ impl Tree {
         }));
         next.extend(line.next.into_iter().map(|(id, arena)| (root + id, arena)));
         self.num_elements += line.num_elements;
+        self.num_sums += line.num_sums;
         self.num_scales += line.num_scales;
     }
 }
@@ -124,13 +138,23 @@ struct LineTree {
     /// Chance nodes, with the arena index of what follows on each board of the next street.
     next: Vec<(usize, Vec<u32>)>,
     num_elements: u64,
+    num_sums: u64,
     num_scales: u64,
+    compressed: bool,
 }
 
 impl LineTree {
     /// `arena`: its first node on each board.
-    fn read(game: &PostFlopGame, tables: &StreetBoards, arena: Vec<u32>) -> Result<Self, GpuError> {
-        let mut line = Self::default();
+    fn read(
+        game: &PostFlopGame,
+        tables: &StreetBoards,
+        arena: Vec<u32>,
+        compressed: bool,
+    ) -> Result<Self, GpuError> {
+        let mut line = Self {
+            compressed,
+            ..Default::default()
+        };
         line.add_node(game, tables, 0, arena)?;
         Ok(line)
     }
@@ -167,6 +191,7 @@ impl LineTree {
             depth,
             arena,
             store: 0,
+            sums: 0,
             scale: 0,
             locked: false,
         });
@@ -190,10 +215,13 @@ impl LineTree {
             }
             let (boards, stride) = (tables.boards.len(), tables.stride[player]);
             self.nodes[id].store = self.num_elements;
+            self.nodes[id].sums = self.num_sums;
             self.nodes[id].scale = self.num_scales;
             self.nodes[id].locked = locked;
             // Kernels load 16 bytes at once.
-            self.num_elements += ((boards * na * stride) as u64).next_multiple_of(8);
+            let size = |rows: usize| ((boards * rows * stride) as u64).next_multiple_of(8);
+            self.num_elements += size(na);
+            self.num_sums += size(sum_rows(na, self.compressed));
             self.num_scales += (boards * chunks(stride)) as u64;
 
             let ids = (0..na as u32).map(|action| {
@@ -243,6 +271,7 @@ impl LineProgram {
 pub(super) struct RiverStep {
     /// As in [`TreeNode`].
     pub store: u64,
+    pub sums: u64,
     pub scale: u64,
     /// As in [`NodeDesc`].
     pub lock: i32,
@@ -495,6 +524,7 @@ impl StreetPass {
         let node = &street.nodes[id];
         let mut desc = NodeDesc {
             store: node.store,
+            sums: node.sums,
             scale: node.scale as u32,
             act: self.acts.len() as u32,
             na: num_actions as u32,
@@ -715,6 +745,7 @@ impl RiverBuilder<'_> {
         let mut desc = NodeDesc::default();
         let mut step = RiverStep {
             store: node.store,
+            sums: node.sums,
             scale: node.scale,
             lock: -1,
             acts: Vec::with_capacity(children.len()),

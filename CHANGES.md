@@ -4,6 +4,7 @@
 
 - The discounts of the iterations changed, on the CPU and on the GPU: a solve reaches 0.1% of the pot in about 22% fewer iterations, and gives slightly different strategies and values than before for the same target. See `docs/discount-schedule.md`.
 - `solve` and `solve_with_result` measure the exploitability fewer times while it is far from the target, still after a multiple of 10 iterations. A loop of `solve_step` that must stop at the same iteration uses the new `ExploitabilityChecks`.
+- With compression, the GPU does not store the last action of the average strategy of each node: it is what the others leave. A game takes about 20% less GPU memory. `GpuSolver::load_state` then gives every hand the same weight, whatever its strategy sums add up to (the uniform strategy if it has none), and refuses a game whose locks are not those of the solver.
 
 ## 2026-12-30
 

@@ -20,7 +20,7 @@ pub(super) struct Place {
     pub regret: u64,
     pub strat: u64,
     pub scale: u64,
-    /// Elements per board.
+    /// Regrets per board, as in [`RiverOp`].
     pub step: u32,
 }
 
