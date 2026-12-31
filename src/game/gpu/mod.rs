@@ -25,7 +25,7 @@ mod tests;
 pub use engine::{vram_required, GpuSolver};
 
 use super::*;
-use crate::solver::SolveResult;
+use crate::solver::{ExploitabilityChecks, SolveResult};
 use device::Device;
 use std::fmt;
 use std::time::Duration;
@@ -164,14 +164,16 @@ pub fn solve_with_result_gpu(
     let mut solver = GpuSolver::new(game, config)?;
     let mut exploitability = solver.exploitability()?;
     let mut num_iterations = 0;
+    let mut checks = ExploitabilityChecks::new(target_exploitability);
     for t in 0..max_num_iterations {
         if exploitability <= target_exploitability {
             break;
         }
         solver.step(t)?;
         num_iterations = t + 1;
-        if num_iterations % 10 == 0 || num_iterations == max_num_iterations {
+        if checks.is_due(num_iterations) || num_iterations == max_num_iterations {
             exploitability = solver.exploitability()?;
+            checks.record(num_iterations, exploitability);
             if print_progress {
                 println!(
                     "iteration: {num_iterations} / {max_num_iterations} \

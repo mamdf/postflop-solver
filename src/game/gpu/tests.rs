@@ -599,8 +599,8 @@ fn converges_like_the_cpu() {
         let (mut cpu, mut gpu) = (game(&spot), game(&spot));
         cpu.allocate_memory(compressed);
         gpu.allocate_memory(compressed);
-        let a = solve_with_result(&mut cpu, 60, 0.0, false);
-        let b = solve_with_result_gpu(&mut gpu, 60, 0.0, false, &config()).unwrap();
+        let a = solve_with_result(&mut cpu, 100, 0.0, false);
+        let b = solve_with_result_gpu(&mut gpu, 100, 0.0, false, &config()).unwrap();
         assert_eq!(a.num_iterations, b.num_iterations);
         // The rounding to 16 bits is not the same, because the scales are not, and the runs drift
         // apart to either side. With 32 bits they go together.

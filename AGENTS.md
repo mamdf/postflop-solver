@@ -24,6 +24,11 @@ Not the concurrency locks of `mutex_like.rs`. API: `src/game/interpreter.rs`,
 - Evaluating another solver's strategy: rustdoc of `src/profile.rs`. Dumps are GBs:
   run deliberately, full power, in the background.
 
+## Discounts of the iterations
+
+`DiscountParams::new` (CPU and GPU) decides how many iterations every solve takes. Before changing it
+read `docs/discount-schedule.md`: how it was measured, and what was tried and discarded.
+
 ## GPU (`gpu` feature)
 
 `gpu/*.cu` are the CUDA kernels and `src/game/gpu/` runs them. They must do the updates of

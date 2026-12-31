@@ -72,10 +72,12 @@ fn main() {
     println!("Exploitability: {:.2}", exploitability);
 
     // solve the game manually
+    // let mut checks = ExploitabilityChecks::new(target_exploitability);
     // for i in 0..max_num_iterations {
     //     solve_step(&game, i);
-    //     if (i + 1) % 10 == 0 {
+    //     if checks.is_due(i + 1) {
     //         let exploitability = compute_exploitability(&game);
+    //         checks.record(i + 1, exploitability);
     //         if exploitability <= target_exploitability {
     //             println!("Exploitability: {:.2}", exploitability);
     //             break;

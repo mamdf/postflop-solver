@@ -140,8 +140,9 @@ const CHANCE: [f32; 3] = [1.0, 1.0 / 45.0, 1.0 / 44.0];
 
 /// Iterations after which `step` evens out the hands that differ in merged suits. The rounding
 /// separates them and the iterations make the difference grow, although a game that merges suits is
-/// only right if they play the same. A solve measures the exploitability as often, right after it, so
-/// that it is that of the strategy which the game gets.
+/// only right if they play the same. A solve measures the exploitability right after it
+/// ([`ExploitabilityChecks`](crate::ExploitabilityChecks) gives multiples of this), so that it is
+/// that of the strategy which the game gets.
 pub(super) const MERGE_EVERY: u32 = 10;
 
 const FORWARD: usize = 0;
@@ -662,7 +663,7 @@ impl GpuSolver {
         } else {
             (&plan.backward, self.kernel_of(mode, BACKWARD))
         };
-        let shared = SharedLayout::new(so, so, 0);
+        let shared = SharedLayout::new(so, 0, so, RiverSlots::default());
         params.sh_s = shared.s as u32;
         for level in levels {
             (params.node0, params.n_nodes) = (level.node0, level.num_nodes);
@@ -710,7 +711,7 @@ impl GpuSolver {
         let [so, sp, uso, usp] =
             [params.so, params.sp, params.up_so, params.up_sp].map(|x| x as usize);
         let shared = river_shared(plan, so, sp, uso);
-        (params.sh_s, params.sh_folds) = (shared.s as u32, shared.folds as u32);
+        params.sh_s = shared.s as u32;
         for program in &self.passes[own][i].programs {
             params.constants = program.constants.buffer.ptr();
             params.n_groups = program.num_groups;
@@ -907,8 +908,7 @@ impl TableBuffers {
 }
 
 fn river_shared(plan: &StreetPass, so: usize, sp: usize, up_so: usize) -> SharedLayout {
-    let longest = so.max(sp);
-    SharedLayout::new(longest, longest.max(up_so), plan.river_slots)
+    SharedLayout::new(so, sp, so.max(sp).max(up_so), plan.river_slots)
 }
 
 /// Threads of a block: each one handles four hands.

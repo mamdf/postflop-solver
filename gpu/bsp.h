@@ -87,6 +87,7 @@ FN u32 bits(float a) { return __float_as_uint(a); }
 
 // Asks for a word of the video memory that will be read later, so that it is in the L2 cache by then.
 FN void touch(u64 address) { asm volatile("prefetch.global.L2 [%0];" :: "l"(address)); }
+FN float from_bits(u32 a) { return __uint_as_float(a); }
 
 // Sum and largest value over a warp.
 FN u32 reduce_add(u32 x) {
@@ -200,6 +201,7 @@ FN void shared_add(u32* p, u32 v) { *p += v; }
 FN float fma_(float a, float b, float c) { return a * b + c; }
 FN u32 opaque(u32 x) { return x; }
 FN void touch(u64) {}
+FN float from_bits(u32 a) { float r; memcpy(&r, &a, sizeof r); return r; }
 FN u32 bits(float a) { u32 r; memcpy(&r, &a, sizeof r); return r; }
 
 FN void block_add(LV<u32>& x, u32* out, u32 threads) {

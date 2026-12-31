@@ -26,8 +26,9 @@ struct Shared {
     u32* cf;    // folding reach per card (the first word of each pair)
     u32* ends;  // running sums at the beginning and at the end of each card's list
     u32* x;     // reach at a terminal node, then its prefix sums by strength
-    u32* s;     // folding reach, then the prefix sums of the per-card lists; the river also leaves
-                // here the values of the traverser's showdowns and folds
+    u32* s;     // folding reach, then the prefix sums of the per-card lists
+                // The river also leaves the values of the traverser's showdowns in `x`, and those of
+                // the folds in `s`.
     METHOD Shared(const Params& p, u32* m)
         : tmp(m), cf(m + 32), ends(m + 32 + 2 * PFS_CARDS), x(m + SHARED_FIXED), s(m + p.sh_s) {}
     // Hands of thread `t` in a vector of a river program.
@@ -105,8 +106,14 @@ struct Pair<true> {
 template <>
 struct Pair<false> {
     u32 q;
-    METHOD float regret(int k) const { return (float)(i16)(q >> (16 * k)); }
-    METHOD float sum(int k) const { return (float)(u16)(q >> (16 * k)); }
+    // As the low bits of a float they are 2^23 more than what they are. It takes a subtraction, which
+    // the GPU does faster than the conversion of an integer.
+    METHOD static float half(u32 x, int k, float bias) {
+        return from_bits((k ? x >> 16 : x & 0xffff) | 0x4b000000u) - bias;
+    }
+    METHOD float sum(int k) const { return half(q, k, 8388608.f); }
+    // The flipped bit adds 2^15 more, for the sign.
+    METHOD float regret(int k) const { return half(q ^ 0x80008000u, k, 8421376.f); }
 };
 // From two floats. The 16-bit integers are in their low bits.
 FN void pack(Pair<true>& to, float x, float y) { to.q[0] = x; to.q[1] = y; }
@@ -808,9 +815,9 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
             PAR(t) {
                 if (t < n.sp) {
                     if (op.flags & NODE_SHOWDOWN)
-                        store_f4(reinterpret_cast<float*>(sh.s) + 4 * t, sdv[t]);
+                        store_f4(reinterpret_cast<float*>(sh.x) + 4 * t, sdv[t]);
                     if (op.flags & NODE_FOLD)
-                        store_f4(reinterpret_cast<float*>(sh.tmp) + p.sh_folds + 4 * t, fdv[t]);
+                        store_f4(reinterpret_cast<float*>(sh.s) + 4 * t, fdv[t]);
                 }
             }
         }
@@ -845,7 +852,9 @@ FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
         if (4 * t < (own ? p.sp : p.so)) {
             const u64 row = at + t * op.na * (F32 ? 16 : 8);
             if (MODE == M_SOLVE) touch(op.regret + row);
-            if (MODE != M_SOLVE || own) touch(op.strat + row);
+            if (own ? MODE != M_BEST : MODE != M_SOLVE) touch(op.strat + row);
+            if (!F32 && MODE == M_SOLVE && own && t % 32 == 0)
+                touch(op.scale + 4 * (board * ((p.sp + PFS_CHUNK - 1) / PFS_CHUNK) + t / 32));
         }
     }
 }

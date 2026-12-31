@@ -109,8 +109,8 @@ fn program(
             index,
             op0,
             nops: ops.len() as u32 - op0,
-            reach: shared.vector(line.reach as usize),
-            cfv: shared.vector(line.out as usize),
+            reach: shared.reach(line.reach),
+            cfv: shared.values(line.out),
             pad: [0; 2],
         });
     }
@@ -151,7 +151,8 @@ fn encode(step: &RiverStep, shared: &SharedLayout, place: Place, ops: &mut Vec<R
         *to = match kind {
             ACT_FOLD => shared.fold_values(),
             ACT_SHOWDOWN => shared.show_values(),
-            _ => shared.vector(slot as usize),
+            _ if step.flags & NODE_OWN != 0 => shared.values(slot),
+            _ => shared.reach(slot),
         };
     }
     let mut op = RiverOp {
@@ -159,8 +160,8 @@ fn encode(step: &RiverStep, shared: &SharedLayout, place: Place, ops: &mut Vec<R
         flags: step.flags as u8,
         fold: ends(ACT_FOLD),
         show: ends(ACT_SHOWDOWN),
-        reach: shared.vector(step.reach as usize),
-        cfv: step.cfv.map_or(NO_VECTOR, |v| shared.vector(v as usize)),
+        reach: shared.reach(step.reach),
+        cfv: step.cfv.map_or(NO_VECTOR, |v| shared.values(v)),
         acts: [0; OP_ACTIONS],
         regret: place.regret,
         strat: place.strat,
