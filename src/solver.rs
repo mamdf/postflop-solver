@@ -32,9 +32,18 @@ pub struct SolveResult {
 const AVERAGE_RESET: u32 = 16;
 
 impl DiscountParams {
+    /// The factors of an iteration of `game`.
+    fn of<T: Game>(game: &T, current_iteration: u32) -> Self {
+        Self::new(current_iteration, game.uses_custom_terminal_utility())
+    }
+
     /// Discounted CFR with a schedule that changes with the iterations. It was chosen by measuring:
-    /// see `docs/discount-schedule.md`.
-    pub fn new(current_iteration: u32) -> Self {
+    /// see `docs/discount-schedule.md`. With a tournament ICM or a high bubble factor it can stop
+    /// improving too soon, so the games with a `custom_utility` use the original one.
+    pub fn new(current_iteration: u32, custom_utility: bool) -> Self {
+        if custom_utility {
+            return Self::original(current_iteration);
+        }
         let t = current_iteration as f64;
 
         // The first iterations are far from the equilibrium: a low exponent forgets them sooner.
@@ -65,7 +74,7 @@ impl DiscountParams {
         }
     }
 
-    /// The schedule of the original solver, until December 2026.
+    /// The schedule of the original solver, for every game until December 2026.
     fn original(current_iteration: u32) -> Self {
         // 0, 1, 4, 16, 64, 256, ...
         let nearest_lower_power_of_4 = match current_iteration {
@@ -204,7 +213,7 @@ pub fn solve_with_result<T: Game>(
             break;
         }
 
-        let params = DiscountParams::new(t);
+        let params = DiscountParams::of(game, t);
 
         // alternating updates
         for player in 0..2 {
@@ -263,7 +272,8 @@ pub fn solve_step<T: Game>(game: &T, current_iteration: u32) {
 }
 
 /// [`solve_step`] with the discounts of the original solver. The iterations of a solve must all be of
-/// this kind. It is slower, and only for reproducing the solutions that the original one published.
+/// this kind. It is only for reproducing the solutions that the original one published: it is slower,
+/// except with a tournament ICM or a bubble factor, where [`solve_step`] does the same.
 #[doc(hidden)]
 pub fn solve_step_original<T: Game>(game: &T, current_iteration: u32) {
     for player in 0..2 {
@@ -273,7 +283,7 @@ pub fn solve_step_original<T: Game>(game: &T, current_iteration: u32) {
 
 /// The half of an iteration that updates `player`.
 pub(crate) fn solve_player<T: Game>(game: &T, player: usize, current_iteration: u32) {
-    solve_player_with(game, player, &DiscountParams::new(current_iteration));
+    solve_player_with(game, player, &DiscountParams::of(game, current_iteration));
 }
 
 fn solve_player_with<T: Game>(game: &T, player: usize, params: &DiscountParams) {
@@ -605,7 +615,7 @@ mod tests {
 
     #[test]
     fn the_average_forgets_the_first_iterations() {
-        let gamma = |t| DiscountParams::new(t).gamma_t;
+        let gamma = |t| DiscountParams::new(t, false).gamma_t;
         assert_eq!((gamma(0), gamma(1)), (0.0, 1.0 / 16.0));
         assert_eq!(gamma(AVERAGE_RESET), 0.0);
         assert_eq!(gamma(AVERAGE_RESET + 1), 1.0 / 16.0);
@@ -613,7 +623,7 @@ mod tests {
 
     #[test]
     fn the_first_iterations_leave_no_positive_regrets() {
-        let alpha = |t| DiscountParams::new(t).alpha_t;
+        let alpha = |t| DiscountParams::new(t, false).alpha_t;
         assert_eq!((alpha(0), alpha(1)), (0.0, 0.0));
         assert!((2..1000).all(|t| 0.0 < alpha(t) && alpha(t) <= alpha(t + 1) && alpha(t) <= 1.0));
     }

@@ -72,6 +72,8 @@ pub struct GpuSolver {
     pub(super) device: Device,
     pub(super) compressed: bool,
     raked: bool,
+    /// [`Game::uses_custom_terminal_utility`], which decides the discounts.
+    custom_utility: bool,
     pub(super) streets: Vec<Street>,
     pub(super) passes: [Vec<PassBuffers>; 2],
     tables: Vec<TableBuffers>,
@@ -458,6 +460,7 @@ impl GpuSolver {
         let solver = Self {
             compressed,
             raked: game.is_raked() || game.uses_custom_terminal_utility(),
+            custom_utility: game.uses_custom_terminal_utility(),
             streets,
             passes: uploaded,
             tables,
@@ -554,7 +557,7 @@ impl GpuSolver {
         player: usize,
         current_iteration: u32,
     ) -> Result<(), GpuError> {
-        let params = DiscountParams::new(current_iteration);
+        let params = DiscountParams::new(current_iteration, self.custom_utility);
         let before = params.gamma_t as f64 * self.strat_total[player];
         let after = before + 1.0;
         let (keep, gain) = if self.compressed {
