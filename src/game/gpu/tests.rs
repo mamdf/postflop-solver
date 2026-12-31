@@ -6,7 +6,7 @@ use crate::bet_size::BetSizeOptions;
 use crate::card::*;
 use crate::game::tests::{game_with_merged_suits, lock_root, real_exploitability};
 use crate::interface::{Game, GameNode};
-use crate::solver::{solve_player, solve_with_result};
+use crate::solver::{solve_player, solve_step, solve_with_result};
 use crate::utility::*;
 use crate::{card_from_str, flop_from_str};
 #[cfg(feature = "bincode")]
@@ -252,8 +252,9 @@ fn check_solved(cpu: &PostFlopGame, gpu: &PostFlopGame) {
     assert!(cpu.is_solved() && gpu.is_solved());
     let compressed = cpu.is_compression_enabled();
     assert!(cpu.storage1 == gpu.storage1, "the strategies differ");
-    // Here a rounding error is not relative to a sum over the iterations. With 16 bits most of it
-    // is a step of 3.1e-5, and the rest depends on the strategies: up to 2.2e-5 with random ones.
+    // Here a rounding error is not relative to a sum over the iterations. With 16 bits it is a step
+    // of 3.1e-5 and a rest that depends on the strategies: up to 2.2e-5 with the random ones of these
+    // tests, and more with other seeds (8.5e-5 in `rake_of_ties`).
     let step = if compressed { 6e-5 } else { 1e-5 };
     let mut found = [0; 3];
     for (i, (x, y)) in cpu.node_arena.iter().zip(&gpu.node_arena).enumerate() {
@@ -907,8 +908,68 @@ fn refuses_another_game() {
     assert!(matches!(result, Err(GpuError::Unsupported(_))));
     // The solver does not have the locks of later.
     lock_by_suit(&mut first, &[], 0);
-    let result = solver.write_back(&mut first, true);
-    assert!(matches!(result, Err(GpuError::Unsupported(_))));
+    for result in [
+        solver.load_state(&first),
+        solver.write_back(&mut first, true),
+    ] {
+        assert!(matches!(result, Err(GpuError::Unsupported(_))));
+    }
+}
+
+/// The strategy of a node before its lock is still there after a copy without iterations between.
+#[test]
+fn keeps_what_a_lock_hides() {
+    for compressed in [false, true] {
+        let mut game = game(&Spot {
+            board: "QhJd2h7c",
+            turn_bets: "33%,70%",
+            ..SPOT
+        });
+        game.allocate_memory(compressed);
+        // Before the first iteration there is nothing, and all is uniform.
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        let uniform = compute_exploitability(&game);
+        solver.load_state(&game).unwrap();
+        close(
+            solver.exploitability().unwrap(),
+            uniform,
+            1e-3,
+            "at the start",
+        );
+        for t in 0..20 {
+            solve_step(&game, t);
+        }
+        // Some hands took only the last action.
+        let (hands, actions) = (game.private_cards(0).len(), game.available_actions().len());
+        let last = hands * (actions - 1);
+        {
+            let mut root = game.node_arena[0].lock();
+            for hand in (0..hands).step_by(3) {
+                for action in 0..actions {
+                    let x = (action == actions - 1) as u8;
+                    if compressed {
+                        root.strategy_compressed_mut()[action * hands + hand] = x as u16 * u16::MAX;
+                    } else {
+                        root.strategy_mut()[action * hands + hand] = x as f32;
+                    }
+                }
+            }
+        }
+        let before = game.strategy();
+        assert!(before[last..].iter().any(|&x| x > 0.0 && x < 1.0));
+
+        let mut check = vec![0.0; hands * actions];
+        check[..hands].fill(1.0);
+        game.lock_current_strategy(&check);
+        let mut solver = GpuSolver::new(&game, &config()).unwrap();
+        solver.load_state(&game).unwrap();
+        solver.write_back(&mut game, true).unwrap();
+        game.unlock_current_strategy();
+        let after = game.strategy();
+        for (i, (&x, &y)) in before.iter().zip(&after).enumerate() {
+            close(x, y, 1e-4, &format!("action {}, {}", i / hands, i % hands));
+        }
+    }
 }
 
 #[test]

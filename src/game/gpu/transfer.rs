@@ -71,7 +71,8 @@ impl Row<'_> {
     }
 
     /// [`write`](Self::write) for 16-bit strategy sums, where the last action is what is left up to
-    /// `total`. The locked hands of `locks` have none.
+    /// `total`. The locked hands of `locks` have none after an iteration: only then their rows are
+    /// all 0.
     fn write_sums(
         &self,
         values: &[u16],
@@ -97,7 +98,7 @@ impl Row<'_> {
                     // As in `write`.
                     unsafe { *to.get_unchecked_mut(a * hands + hand as usize) = x };
                 }
-                let last = if is_locked(locks, hand as usize) {
+                let last = if used == 0 && is_locked(locks, hand as usize) {
                     0
                 } else {
                     total.saturating_sub(used)
@@ -118,6 +119,7 @@ fn most_sums(sums: &[u16], actions: usize) -> f64 {
 
 /// 16-bit strategy sums of a node as the device has them, where those of each hand add up to
 /// `u16::MAX`. A hand without any has the uniform strategy, except for the locked ones of `locks`.
+/// The rows of a locked hand with sums are never 0, which would mean that it has none.
 fn normalize_sums(sums: &[u16], actions: usize, locks: &[f32]) -> Vec<u16> {
     let hands = sums.len() / actions;
     let mut total = vec![0u32; hands];
@@ -131,7 +133,10 @@ fn normalize_sums(sums: &[u16], actions: usize, locks: &[f32]) -> Vec<u16> {
             .map(|(hand, (&x, &total))| match total {
                 0 if is_locked(locks, hand) => 0,
                 0 => u16::MAX / actions as u16,
-                _ => (x as f64 * u16::MAX as f64 / total as f64).round() as u16,
+                _ => {
+                    let x = (x as f64 * u16::MAX as f64 / total as f64).round() as u16;
+                    x.max(is_locked(locks, hand) as u16)
+                }
             })
     });
     rows.collect()
@@ -234,10 +239,16 @@ impl GpuSolver {
     /// [`write_back`](Self::write_back) stored with its regrets.
     ///
     /// Hands that differ only in suits that the game merges get the mean of theirs, if they differ.
+    ///
+    /// With compression, every hand gets the same weight in the average, and one without strategy
+    /// sums gets the uniform strategy: a hand that was locked until now takes more iterations than on
+    /// the CPU to forget it. It fails if the locks of `game` are not those of the solver.
     pub fn load_state(&mut self, game: &PostFlopGame) -> Result<(), GpuError> {
-        self.check_storage(game)?;
         if self.compressed {
+            self.check_game(game)?;
             self.strat_total = self.sums_of(game);
+        } else {
+            self.check_storage(game)?;
         }
         for rows in self.nodes() {
             let rows: Vec<_> = rows.collect();
@@ -332,7 +343,7 @@ impl GpuSolver {
         self.check_storage(game)?;
         if locks::fingerprint(game) != self.locks_fingerprint {
             return Err(GpuError::Unsupported(
-                "the locks of the game changed since the solver was built".into(),
+                "the locks of the game are not those that the solver was built with".into(),
             ));
         }
         Ok(())
