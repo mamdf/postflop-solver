@@ -262,6 +262,18 @@ kernels! {
     MergeF32 = "merge_f32",
 }
 
+/// Kinds of vectors of a river program: the opponent's reaches and the traverser's values.
+pub(super) const REACH: usize = 0;
+pub(super) const VALUES: usize = 1;
+
+/// The vectors that a river program needs at once, in words of shared memory after the first one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RiverSlots {
+    /// By kind, where its slots begin and their length. Both kinds can be in the same slots.
+    pub pools: [(usize, usize); 2],
+    pub words: usize,
+}
+
 /// Shared memory of a block that evaluates terminal nodes (`struct Shared` in `kernels.cu`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SharedLayout {
@@ -269,35 +281,40 @@ pub(super) struct SharedLayout {
     x: usize,
     /// First word of `Shared::s`, where the river also leaves the values of the folds.
     pub s: usize,
-    /// First word and length of the opponent's reaches of a river program, and of the traverser's
-    /// values.
-    slots: [(usize, usize); 2],
+    /// First word of the vectors of a river program.
+    vectors: usize,
+    slots: RiverSlots,
     pub bytes: usize,
 }
 
 impl SharedLayout {
     /// For `so` hands of the opponent and `sp` of the traverser. `largest`: the longest vector that
-    /// goes through `Shared::x`. `slots`: reaches and values that the river program needs at once.
-    pub fn new(so: usize, sp: usize, largest: usize, slots: [usize; 2]) -> Self {
+    /// goes through `Shared::x`.
+    pub fn new(so: usize, sp: usize, largest: usize, slots: RiverSlots) -> Self {
         let x = 32 + 4 * (ALL_CARDS + 1);
         let s = x + largest + 4;
-        let reach = s + sp.max(2 * so) + 4;
-        let values = reach + slots[0] * so;
+        let vectors = s + sp.max(2 * so) + 4;
         Self {
             x,
             s,
-            slots: [(reach, so), (values, sp)],
-            bytes: 4 * (values + slots[1] * sp),
+            vectors,
+            slots,
+            bytes: 4 * (vectors + slots.words),
         }
     }
 
     /// Slots as the kernels name them.
     pub fn reach(&self, slot: u32) -> u16 {
-        vector_at(self.slots[0].0 + slot as usize * self.slots[0].1)
+        self.slot(REACH, slot)
     }
 
     pub fn values(&self, slot: u32) -> u16 {
-        vector_at(self.slots[1].0 + slot as usize * self.slots[1].1)
+        self.slot(VALUES, slot)
+    }
+
+    fn slot(&self, kind: usize, slot: u32) -> u16 {
+        let (first, length) = self.slots.pools[kind];
+        vector_at(self.vectors + first + slot as usize * length)
     }
 
     pub fn show_values(&self) -> u16 {

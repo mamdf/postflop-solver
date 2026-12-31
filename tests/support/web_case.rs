@@ -210,7 +210,20 @@ pub fn target_exploitability(spec: &CanonicalWebCaseSpec) -> f32 {
 pub fn solve_game(spec: &CanonicalWebCaseSpec) -> SolvedGame {
     let mut game = build_game(spec);
     let target_exploitability = target_exploitability(spec);
-    let final_exploitability = solve(&mut game, spec.max_iterations, target_exploitability, false);
+
+    // The fixtures come from the web version of the original solver. At 0.5% of the pot a solution
+    // still depends on the way there, so only the same iterations give the same one.
+    let mut final_exploitability = f32::INFINITY;
+    for t in 0..spec.max_iterations {
+        solve_step_original(&game, t);
+        if (t + 1) % 10 == 0 {
+            final_exploitability = compute_exploitability(&game);
+            if final_exploitability <= target_exploitability {
+                break;
+            }
+        }
+    }
+    finalize(&mut game);
 
     SolvedGame {
         game,

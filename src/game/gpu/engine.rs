@@ -663,7 +663,7 @@ impl GpuSolver {
         } else {
             (&plan.backward, self.kernel_of(mode, BACKWARD))
         };
-        let shared = SharedLayout::new(so, 0, so, [0; 2]);
+        let shared = SharedLayout::new(so, 0, so, RiverSlots::default());
         params.sh_s = shared.s as u32;
         for level in levels {
             (params.node0, params.n_nodes) = (level.node0, level.num_nodes);

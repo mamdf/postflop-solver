@@ -32,9 +32,8 @@ pub struct SolveResult {
 const AVERAGE_RESET: u32 = 16;
 
 impl DiscountParams {
-    /// Discounted CFR with a schedule that changes with the iterations. It was chosen by measuring
-    /// the iterations to 0.1% and 0.05% of the pot on eleven flops and turns: see
-    /// `docs/discount-schedule.md`.
+    /// Discounted CFR with a schedule that changes with the iterations. It was chosen by measuring:
+    /// see `docs/discount-schedule.md`.
     pub fn new(current_iteration: u32) -> Self {
         let t = current_iteration as f64;
 
@@ -62,6 +61,27 @@ impl DiscountParams {
         Self {
             alpha_t: (pow_alpha / (pow_alpha + 1.0)) as f32,
             beta_t: beta_t as f32,
+            gamma_t: pow_gamma as f32,
+        }
+    }
+
+    /// The schedule of the original solver, until December 2026.
+    fn original(current_iteration: u32) -> Self {
+        // 0, 1, 4, 16, 64, 256, ...
+        let nearest_lower_power_of_4 = match current_iteration {
+            0 => 0,
+            x => 1 << ((x.leading_zeros() ^ 31) & !1),
+        };
+
+        let t_alpha = (current_iteration as i32 - 1).max(0) as f64;
+        let t_gamma = (current_iteration - nearest_lower_power_of_4) as f64;
+
+        let pow_alpha = t_alpha * t_alpha.sqrt();
+        let pow_gamma = (t_gamma / (t_gamma + 1.0)).powi(3);
+
+        Self {
+            alpha_t: (pow_alpha / (pow_alpha + 1.0)) as f32,
+            beta_t: 0.5,
             gamma_t: pow_gamma as f32,
         }
     }
@@ -242,8 +262,21 @@ pub fn solve_step<T: Game>(game: &T, current_iteration: u32) {
     }
 }
 
+/// [`solve_step`] with the discounts of the original solver. The iterations of a solve must all be of
+/// this kind. It is slower, and only for reproducing the solutions that the original one published.
+#[doc(hidden)]
+pub fn solve_step_original<T: Game>(game: &T, current_iteration: u32) {
+    for player in 0..2 {
+        solve_player_with(game, player, &DiscountParams::original(current_iteration));
+    }
+}
+
 /// The half of an iteration that updates `player`.
 pub(crate) fn solve_player<T: Game>(game: &T, player: usize, current_iteration: u32) {
+    solve_player_with(game, player, &DiscountParams::new(current_iteration));
+}
+
+fn solve_player_with<T: Game>(game: &T, player: usize, params: &DiscountParams) {
     let mut result = Vec::with_capacity(game.num_private_hands(player));
     solve_recursive(
         result.spare_capacity_mut(),
@@ -251,7 +284,7 @@ pub(crate) fn solve_player<T: Game>(game: &T, player: usize, current_iteration: 
         &mut game.root(),
         player,
         game.initial_weights(player ^ 1),
-        &DiscountParams::new(current_iteration),
+        params,
     );
 }
 

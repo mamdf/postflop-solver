@@ -269,10 +269,10 @@ pub(super) struct StreetPass {
     pub forward: Vec<Level>,
     /// Traverser levels from the leaves up. Empty on the river.
     pub backward: Vec<Level>,
-    /// River only: the programs of the lines, instead of `nodes` and `acts`, and the reaches and
-    /// values that they need at once.
+    /// River only: the programs of the lines, instead of `nodes` and `acts`, and the vectors that
+    /// they need at once.
     pub programs: Vec<LineProgram>,
-    pub river_slots: [usize; 2],
+    pub river_slots: RiverSlots,
     /// River only: the lines without decisions, in groups of `RUN_LINES`.
     pub runs: Vec<RunDesc>,
     /// Vectors per board in the reach and value buffers of the street.
@@ -540,11 +540,30 @@ impl StreetPass {
     }
 
     /// The river: a program per line, which one block runs from beginning to end.
+    ///
+    /// The less shared memory a block takes, the more of them run at once. A slot that serves for
+    /// reaches and for values is seldom empty, but has the length of the longest range.
     pub fn build_river(
         game: &PostFlopGame,
         street: &Street,
         own: usize,
         up: Option<&StreetPass>,
+    ) -> Self {
+        let apart = Self::river_with(game, street, own, up, [0, 1]);
+        let together = Self::river_with(game, street, own, up, [0, 0]);
+        if apart.river_slots.words < together.river_slots.words {
+            apart
+        } else {
+            together
+        }
+    }
+
+    fn river_with(
+        game: &PostFlopGame,
+        street: &Street,
+        own: usize,
+        up: Option<&StreetPass>,
+        pools: [usize; 2],
     ) -> Self {
         let mut b = RiverBuilder {
             game,
@@ -552,6 +571,7 @@ impl StreetPass {
             own,
             pass: StreetPass::default(),
             steps: Vec::new(),
+            pools,
             used: Default::default(),
         };
         for line in &street.lines {
@@ -580,7 +600,16 @@ impl StreetPass {
                 steps: std::mem::take(&mut b.steps),
             });
         }
-        b.pass.river_slots = [b.used[REACH].len(), b.used[VALUES].len()];
+        let stride = street.tables.stride;
+        let [mut so, mut sp] = [stride[own ^ 1], stride[own]];
+        if pools[REACH] == pools[VALUES] {
+            (so, sp) = (so.max(sp), so.max(sp));
+        }
+        let reaches = b.used[0].len() * so;
+        b.pass.river_slots = RiverSlots {
+            pools: [(0, so), (pools[VALUES] * reaches, sp)],
+            words: reaches + b.used[1].len() * sp,
+        };
         let runs = b.pass.runs.len().next_multiple_of(RUN_LINES);
         b.pass.runs.resize(runs, RunDesc::NONE);
         b.pass
@@ -635,17 +664,15 @@ struct RiverBuilder<'a> {
     pass: StreetPass,
     /// Program of the current line.
     steps: Vec<RiverStep>,
-    /// Slots of the block that are taken at this point of the program. Those of the reaches are
-    /// apart from those of the values because the players have a different number of hands.
+    /// Which slots the reaches and the values take: the same, or each their own.
+    pools: [usize; 2],
+    /// Slots of the block that are taken at this point of the program.
     used: [Vec<bool>; 2],
 }
 
-const REACH: usize = 0;
-const VALUES: usize = 1;
-
 impl RiverBuilder<'_> {
-    fn take(&mut self, pool: usize) -> u32 {
-        let pool = &mut self.used[pool];
+    fn take(&mut self, kind: usize) -> u32 {
+        let pool = &mut self.used[self.pools[kind]];
         let free = pool.iter().position(|used| !used);
         let slot = free.unwrap_or_else(|| {
             pool.push(false);
@@ -655,8 +682,8 @@ impl RiverBuilder<'_> {
         slot as u32
     }
 
-    fn free(&mut self, pool: usize, slot: u32) {
-        self.used[pool][slot as usize] = false;
+    fn free(&mut self, kind: usize, slot: u32) {
+        self.used[self.pools[kind]][slot as usize] = false;
     }
 
     /// About how many slots the subtree takes besides its reach and its result.
