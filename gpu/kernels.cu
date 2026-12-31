@@ -158,10 +158,6 @@ struct Row {
     METHOD void load(u64 base, u32 t, u32) {
         load_words<WORDS>(reinterpret_cast<u32*>(held), ptr<u32>(base) + t * WORDS);
     }
-    METHOD void clear() {
-        UNROLL_ALL
-        for (u32 i = 0; i < WORDS; i++) reinterpret_cast<u32*>(held)[i] = 0;
-    }
     METHOD void store(u64 base, u32 t, u32) {
         store_words<WORDS>(mptr<u32>(base) + t * WORDS, reinterpret_cast<const u32*>(held));
     }
@@ -176,7 +172,6 @@ struct Row<F32, 0, 0> {
         at = mptr<Pair<F32>>(base) + 2 * t * n;
         na = n;
     }
-    METHOD void clear() {}
     METHOD void store(u64, u32, u32) {}
     METHOD Pair<F32> get(u32 h, u32 a) const { return at[h * na + a]; }
     METHOD void put(u32 h, u32 a, const Pair<F32>& x) { at[h * na + a] = x; }
@@ -466,12 +461,10 @@ FN void opponent_node(const Params& p, const Node& nd, u32 tab, Used n, Acts act
         PAR(t) {
             fsum[t] = 0;
             if (t < n.so) {
+                typename RowOf<F32, N, AVG>::type row;
+                load_row(row, nd, t, na, p.total >> 16);
                 const float unit = ends ? fixed_scale(sum[t] * n.so) : 0.f;
                 const f4 r = reach(t);
-                // Hands that never come here play anything: their row is not read.
-                typename RowOf<F32, N, AVG>::type row;
-                if (!RIVER || N == 0 || sum4(r) > NO_REACH) load_row(row, nd, t, na, p.total >> 16);
-                else row.clear();
                 f4 each, sums;  // `sums` only for 32 bits
                 UNROLL_ALL
                 for (int k = 0; k < 4; k++) {
@@ -933,14 +926,14 @@ FN void river_op(const Params& p, const RiverOp& op, u32 board, u32 tab, Used n,
     }
 }
 
-// Asks for what a node stores, except for the hands of the opponent that are not `in` the line.
+// Asks for what a node stores.
 template <bool F32, int MODE>
-FN void touch_op(const Params& p, const RiverOp& op, u32 board, LV<bool>& in, u32 threads) {
+FN void touch_op(const Params& p, const RiverOp& op, u32 board, u32 threads) {
     const bool own = op.flags & NODE_OWN;
     const u64 at = (u64)(board * op.step) * (F32 ? 4 : 2), sums = sums_at<F32>(p, op, board);
     const u32 row = op.na * (F32 ? 16 : 8), sums_row = sum_rows(F32, op.na) * (F32 ? 16 : 8);
     PAR(t) {
-        if (4 * t < (own ? p.sp : p.so) && (own || in[t])) {
+        if (4 * t < (own ? p.sp : p.so)) {
             if (MODE == M_SOLVE) touch(op.regret + at + t * row);
             if (own ? MODE != M_BEST : MODE != M_SOLVE) touch(op.strat + sums + t * sums_row);
             if (!F32 && MODE == M_SOLVE && own && t % 32 == 0)
@@ -978,10 +971,8 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
         return;
     }
 
-    LV<bool> in;
     for (u32 board = from; board < to; board++) {
-        PAR(t) in[t] = true;
-        touch_op<F32, MODE>(p, ops[lines[l0].op0], board, in, threads);
+        touch_op<F32, MODE>(p, ops[lines[l0].op0], board, threads);
         const BoardDesc bd = ptr<BoardDesc>(p.boards)[board];
         const Used n = used_threads(bd, p.player);
         PAR(t) hands[t] = load_hands(p, bd.tab, true, n, t);
@@ -1000,7 +991,6 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
                     f4 r;
                     for (int k = 0; k < 4; k++) r.v[k] = word(xf, i.v[k]);
                     store_f4(sh.vector(ln.reach, t), r);
-                    in[t] = sum4(r) > NO_REACH;
                 }
             }
             SYNC;
@@ -1008,10 +998,7 @@ FN void river(const Params& p, u32 block, u32 threads, u32* mem) {
                 const RiverOp& op = ops[ln.op0 + i];
                 i += op.na > PFS_OP_ACTIONS ? 2 : 1;
                 const u32 next = i < ln.nops ? ln.op0 + i : l + 1 < l1 ? lines[l + 1].op0 : PFS_NONE;
-                if (i >= ln.nops) {
-                    PAR(t) in[t] = true;
-                }
-                if (next != PFS_NONE) touch_op<F32, MODE>(p, ops[next], board, in, threads);
+                if (next != PFS_NONE) touch_op<F32, MODE>(p, ops[next], board, threads);
                 river_op<F32, MODE, GENERAL>(p, op, board, bd.tab, n, sh, hands, threads);
             }
             PAR(t) {
