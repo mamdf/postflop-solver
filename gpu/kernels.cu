@@ -1274,9 +1274,9 @@ FN void chance_backward(const Params& p, u32 block, u32 threads, u32* mem) {
 
 // The strategies of hands that play the same (`MergedSuits` in `src/game/gpu/locks.rs`) differ by a
 // rounding error: gives them all that of the first one. A row of a node per block: the rows begin at
-// `strat`, `n_nodes` is the number of actions stored, and `same_own` has the first hand of each one. The rows
-// are 16-bit regrets if there is a `rscale`, where their scales begin: those of the two hands can
-// differ.
+// `strat`, `n_nodes` is the number of actions that they have, and `same_own` has the first hand of
+// each one. The rows are 16-bit regrets if there is a `rscale`, where their scales begin: those of
+// the two hands can differ.
 template <class T>
 FN void merge_hands(const Params& p, u32 block, u32 threads, u32*) {
     const u32 na = p.n_nodes;
