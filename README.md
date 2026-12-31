@@ -143,7 +143,9 @@ with compression, on two machines:
   the strategies and the exploitability are wrong. For them, build the game with
   `with_config_isomorphism(.., false)`, which merges no suits and works on both.
 - Measure your GPU: `cargo run --release --features gpu --example gpu_bench`. Compare the results
-  with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`.
+  with the CPU on random flops: `cargo run --release --features gpu --example gpu_parity`. Time whole
+  solves, on either, of the two flops of GTOSolve Bench and of `srp` and `full`: the
+  [`solve_bench`](examples/solve_bench.rs) example.
 - The kernels are compiled already (`gpu/kernels.fatbin`): machine code for Blackwell, and for older
   GPUs an intermediate code that the driver compiles the first time, in some seconds. After changing
   `gpu/*.cu` or `gpu/*.h`, run `gpu/build.sh`, which needs `nvcc`.
