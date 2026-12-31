@@ -542,6 +542,52 @@ fn solve_with_result_reports_executed_iterations() {
     assert!(result.exploitability.is_finite());
 }
 
+/// The discounts of the other games can stop improving too soon with these utilities.
+#[test]
+fn custom_utilities_keep_the_original_discounts() {
+    let build = |bubble_factor: [f64; 2], icm: bool| {
+        let range = "AA,KK,QJs,T9s".parse().unwrap();
+        let card_config = CardConfig {
+            range: [range, range],
+            flop: flop_from_str("QhJd2h").unwrap(),
+            turn: card_from_str("7c").unwrap(),
+            river: card_from_str("4s").unwrap(),
+        };
+        let bets = || BetSizeOptions::try_from(("50%", "")).unwrap();
+        let tree_config = TreeConfig {
+            initial_state: BoardState::River,
+            starting_pot: 60,
+            effective_stack: 970,
+            river_bet_sizes: [bets(), bets()],
+            bubble_factor,
+            ..Default::default()
+        };
+        let action_tree = ActionTree::new(tree_config).unwrap();
+        let mut game = PostFlopGame::with_config(card_config, action_tree).unwrap();
+        if icm {
+            game.set_tournament_icm_config(TournamentIcmConfig {
+                stacks: vec![1000.0, 1000.0, 300.0],
+                payouts: vec![50, 30, 20],
+                oop_seat: 0,
+                ip_seat: 1,
+            })
+            .unwrap();
+        }
+        game.allocate_memory(false);
+        game
+    };
+    for (bubble_factor, icm) in [([1.0; 2], false), ([1.5, 1.2], false), ([1.0; 2], true)] {
+        let (one, other) = (build(bubble_factor, icm), build(bubble_factor, icm));
+        for t in 0..10 {
+            solve_step(&one, t);
+            solve_step_original(&other, t);
+        }
+        let custom = one.uses_custom_terminal_utility();
+        assert_eq!(custom, icm || bubble_factor != [1.0; 2]);
+        assert_eq!(one.strategy() == other.strategy(), custom);
+    }
+}
+
 #[test]
 fn tournament_icm_changes_internal_ev() {
     // be careful for straight flushes
