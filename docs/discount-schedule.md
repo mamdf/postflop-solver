@@ -81,14 +81,15 @@ schedule, then new. Two flops with short ranges and three turns; A, B and C are 
 - B: 5000, 4500 and 4000, for 50, 30 and 20.
 - C: 4000, 8000, 300, 6000 and 2000, for 40, 30, 20 and 10.
 
-With a bubble factor of 2.5 for both players the new schedule also stops: on KsTc9s it was at 0.22%
-after 400 iterations and at 0.31% after 600, against 0.12% and less than 0.05%. With factors from 1.2 to
-2.2 it did not stop.
+With a bubble factor of 2.5 for both players, on the same five boards, the new schedule stops on one: on
+KsTc9s it was at 0.22% after 400 iterations and at 0.31% after 600, and the original one at 0.12% after 400
+and below 0.05% at 560. On 8d6c3c it is slower: 0.25% after 600, against 0.12%. With 1.6 and 1.2, and with
+1.2 and 2.2, the ten games went on improving until they ended, after 400 to 600 iterations.
 
 Rake also takes value from both players, but the new schedule goes on improving there, up to the 1600
 iterations measured on six games: 5% with a cap of 0.15 pots, and 10% without a cap that matters. Neither
 schedule is better on all of them, and the games with rake use the new one. With the root locked, on
-three games without rake and one with it, both took about as many iterations.
+three games without rake and one with it, both took about as many iterations, up to 400.
 
 On those 15 ICM games, an α from 1.5 to 2.0 with the factor 0.5 for the negative regrets, γ = 4 and the
 reset at 16 needed as many iterations as the original schedule (0.95 times to 0.1%). It is not worth

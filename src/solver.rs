@@ -272,7 +272,8 @@ pub fn solve_step<T: Game>(game: &T, current_iteration: u32) {
 }
 
 /// [`solve_step`] with the discounts of the original solver. The iterations of a solve must all be of
-/// this kind. It is slower, and only for reproducing the solutions that the original one published.
+/// this kind. It is only for reproducing the solutions that the original one published: it is slower,
+/// except with a tournament ICM or a bubble factor, where [`solve_step`] does the same.
 #[doc(hidden)]
 pub fn solve_step_original<T: Game>(game: &T, current_iteration: u32) {
     for player in 0..2 {

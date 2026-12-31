@@ -10,6 +10,7 @@
 //! - **Algorithm**: The solver uses the state-of-the-art [Discounted CFR] algorithm.
 //!   Its α and β change with the iterations, γ is 4.0 instead of the 2.0 recommended in the original paper,
 //!   and the cumulative strategy starts again at iteration 16.
+//!   The games with a tournament ICM or a bubble factor use the factors of the original solver.
 //!   `docs/discount-schedule.md` tells why.
 //! - **Performance**: The solver engine is highly optimized for performance with maintainable code.
 //!   The engine supports multithreading by default, and it takes full advantage of unsafe Rust in hot spots.

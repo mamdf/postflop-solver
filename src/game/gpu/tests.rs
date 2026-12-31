@@ -598,7 +598,8 @@ fn locked_nodes() {
 
 #[test]
 fn converges_like_the_cpu() {
-    // With 16 bits, a setback comes in one of them before the other: these are iterations far from one.
+    // With 16 bits, a setback comes in one of them before the other. The game with ICM stops before
+    // its first one that differs, which comes between 60 and 80.
     for (compressed, icm, iterations) in [(false, false, 100), (true, false, 100), (true, true, 60)]
     {
         let spot = Spot {
