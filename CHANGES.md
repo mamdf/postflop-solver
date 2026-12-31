@@ -1,5 +1,10 @@
 # List of breaking changes
 
+## 2026-12-31
+
+- The discounts of the iterations changed, on the CPU and on the GPU: a solve reaches 0.1% of the pot in about 22% fewer iterations, and gives slightly different strategies and values than before for the same target. See `docs/discount-schedule.md`.
+- `solve` and `solve_with_result` measure the exploitability fewer times while it is far from the target, still after a multiple of 10 iterations. A loop of `solve_step` that must stop at the same iteration uses the new `ExploitabilityChecks`.
+
 ## 2026-12-30
 
 - `PostFlopGame`: a game that does not fit in `memory_limit()` is refused. `with_config` and the methods that set a tournament ICM give an error, and `allocate_memory` panics; the new `try_allocate_memory` gives an error. By default the limit is the memory that the system has available; `set_memory_limit` changes it.

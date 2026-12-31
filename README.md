@@ -64,8 +64,7 @@ without re-solving. See [docs/compact-solution.md](docs/compact-solution.md) and
 
 - **Algorithm**: The solver uses the state-of-the-art [Discounted CFR] algorithm.
   Its α and β change with the iterations, γ is 4.0 instead of the 2.0 recommended in the original paper,
-  and the cumulative strategy takes every other iteration and starts again at iteration 16.
-  [Why](docs/discount-schedule.md).
+  and the cumulative strategy starts again at iteration 16. [Why](docs/discount-schedule.md).
 - **Performance**: The solver engine is highly optimized for performance with maintainable code.
   The engine supports multithreading by default, and it takes full advantage of unsafe Rust in hot spots.
   The developer reviews the assembly output from the compiler and ensures that SIMD instructions are used as much as possible.
@@ -120,14 +119,15 @@ with compression, on two machines:
 
 | Spot of `gpu_bench` | Game on the CPU | Ryzen 5 5600X | RTX 5060 Ti | Xeon 6975P-C, 8 threads | RTX PRO 4500 Blackwell |
 |---|---|---|---|---|---|
-| `full`: flop, whole ranges | 2.44 GiB | 749 | 20.4 | 715 | 12.3 |
-| `srp`: flop, single raised pot | 4.10 GiB | 1229 | 35.8 | 1178 | 22.4 |
+| `full`: flop, whole ranges | 2.44 GiB | 749 | 20.4 | 715 | 12.6 |
+| `srp`: flop, single raised pot | 4.10 GiB | 1229 | 35.8 | 1178 | 24.0 |
 | `medium`: flop, short ranges | 32 MiB | 8.3 | 0.46 | 7.2 | 0.37 |
 | `turn` | under 5 MiB | 0.13 | 0.08 | 0.16 | 0.11 |
-| `river` | under 5 MiB | 0.005 | 0.043 | 0.005 | 0.066 |
+| `river` | under 5 MiB | 0.005 | 0.043 | 0.005 | 0.067 |
 
-- Games that merge suits, such as `srp`, now take 5 to 6% more per iteration than in the table, to
-  keep the merged hands equal: 23.8 ms on the RTX PRO 4500.
+- The column of the RTX PRO 4500 is of 2026-12-31 and the others are older. Since then the games that
+  merge suits, such as `srp`, take 5 to 6% more per iteration, to keep the merged hands equal. Those
+  with wide ranges of different length and many bet sizes take less, up to 24%.
 - Besides the iterations, a solve on the RTX 5060 Ti takes about 0.45 s in `full`, 0.7 s in `srp` and
   0.02 s in `medium`, most of it to store the strategy and the values in the game.
 - A small game is faster on the CPU, and starting the GPU takes some 0.15 s more. In a program that
@@ -147,9 +147,10 @@ with compression, on two machines:
   `gpu/*.cu` or `gpu/*.h`, run `gpu/build.sh`, which needs `nvcc`.
 - Two long solves do not go step by step together: discounted CFR has sudden setbacks (the
   exploitability jumps and then falls again), and the rounding decides at which iteration. Over 60
-  random flops, the exploitability after 200 iterations was on average 1.02 times that of the CPU,
-  with a median of 1.00. After 1000 iterations the median was 0.98 with compression (86 flops) and
-  1.00 without (40 flops), and both had about as many setbacks, some of them of 10 times or more.
+  random flops, the exploitability after 200 iterations was on average 0.99 times that of the CPU, and
+  the EV differed by 0.001% of the pot at most. After 1000 iterations of the discounts of before, the
+  median was 0.98 with compression (86 flops) and 1.00 without (40 flops), and both had about as many
+  setbacks, some of them of 10 times or more.
 - `cargo test --features gpu-host --lib gpu::` compiles the kernels for the CPU and compares every half
   iteration with the CPU solver. With `PFS_TEST_GPU=1` it uses the GPU.
 
