@@ -14,9 +14,8 @@ pub(crate) struct DiscountParams {
     pub(crate) alpha_t: f32,
     /// Factor of the negative cumulative regrets.
     pub(crate) beta_t: f32,
-    /// Factor of the cumulative strategy before it takes the strategy of this iteration. `None`:
-    /// the iteration leaves the cumulative strategy as it is.
-    pub(crate) gamma_t: Option<f32>,
+    /// Factor of the cumulative strategy.
+    pub(crate) gamma_t: f32,
 }
 
 /// Result of a [`solve_with_result`] call.
@@ -31,10 +30,6 @@ pub struct SolveResult {
 
 /// The cumulative strategy forgets what came before this iteration.
 const AVERAGE_RESET: u32 = 16;
-
-/// The cumulative strategy takes one of this many strategies. The ones between them are almost the
-/// same, so the average needs as many iterations, and each one moves less memory.
-const AVERAGE_EVERY: u32 = 2;
 
 impl DiscountParams {
     /// Discounted CFR with a schedule that changes with the iterations. It was chosen by measuring
@@ -56,20 +51,18 @@ impl DiscountParams {
             pow_beta / (pow_beta + 1.0)
         };
 
-        let gamma_t = (current_iteration % AVERAGE_EVERY == 0).then(|| {
-            let last_reset = if current_iteration < AVERAGE_RESET {
-                0
-            } else {
-                AVERAGE_RESET
-            };
-            let taken = ((current_iteration - last_reset) / AVERAGE_EVERY) as f64;
-            (taken / (taken + 1.0)).powi(4) as f32
-        });
+        let last_reset = if current_iteration < AVERAGE_RESET {
+            0
+        } else {
+            AVERAGE_RESET
+        };
+        let t_gamma = (current_iteration - last_reset) as f64;
+        let pow_gamma = (t_gamma / (t_gamma + 1.0)).powi(4);
 
         Self {
             alpha_t: (pow_alpha / (pow_alpha + 1.0)) as f32,
             beta_t: beta_t as f32,
-            gamma_t,
+            gamma_t: pow_gamma as f32,
         }
     }
 }
@@ -384,26 +377,24 @@ fn solve_recursive<T: Game>(
 
         if game.is_compression_enabled() {
             // update the cumulative strategy
-            if let Some(gamma) = params.gamma_t {
-                let scale = node.strategy_scale();
-                let decoder = gamma * scale / u16::MAX as f32;
-                let cum_strategy = node.strategy_compressed_mut();
+            let scale = node.strategy_scale();
+            let decoder = params.gamma_t * scale / u16::MAX as f32;
+            let cum_strategy = node.strategy_compressed_mut();
 
-                strategy.iter_mut().zip(&*cum_strategy).for_each(|(x, y)| {
-                    *x += (*y as f32) * decoder;
-                });
+            strategy.iter_mut().zip(&*cum_strategy).for_each(|(x, y)| {
+                *x += (*y as f32) * decoder;
+            });
 
-                if !locking.is_empty() {
-                    strategy.iter_mut().zip(locking).for_each(|(d, s)| {
-                        if s.is_sign_positive() {
-                            *d = 0.0;
-                        }
-                    })
-                }
-
-                let new_scale = encode_unsigned_slice(cum_strategy, &strategy);
-                node.set_strategy_scale(new_scale);
+            if !locking.is_empty() {
+                strategy.iter_mut().zip(locking).for_each(|(d, s)| {
+                    if s.is_sign_positive() {
+                        *d = 0.0;
+                    }
+                })
             }
+
+            let new_scale = encode_unsigned_slice(cum_strategy, &strategy);
+            node.set_strategy_scale(new_scale);
 
             // update the cumulative regret
             let scale = node.regret_scale();
@@ -431,12 +422,11 @@ fn solve_recursive<T: Game>(
             node.set_regret_scale(new_scale);
         } else {
             // update the cumulative strategy
-            if let Some(gamma) = params.gamma_t {
-                let cum_strategy = node.strategy_mut();
-                cum_strategy.iter_mut().zip(&strategy).for_each(|(x, y)| {
-                    *x = *x * gamma + *y;
-                });
-            }
+            let gamma = params.gamma_t;
+            let cum_strategy = node.strategy_mut();
+            cum_strategy.iter_mut().zip(&strategy).for_each(|(x, y)| {
+                *x = *x * gamma + *y;
+            });
 
             // update the cumulative regret
             let (alpha, beta) = (params.alpha_t, params.beta_t);
@@ -581,13 +571,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_average_skips_iterations_and_forgets_the_first_ones() {
+    fn the_average_forgets_the_first_iterations() {
         let gamma = |t| DiscountParams::new(t).gamma_t;
-        assert_eq!(gamma(0), Some(0.0));
-        assert_eq!(gamma(2), Some(1.0 / 16.0));
-        assert_eq!(gamma(AVERAGE_RESET), Some(0.0));
-        assert_eq!(gamma(AVERAGE_RESET + AVERAGE_EVERY), Some(1.0 / 16.0));
-        assert!((0..100).all(|t| gamma(t).is_some() == (t % AVERAGE_EVERY == 0)));
+        assert_eq!((gamma(0), gamma(1)), (0.0, 1.0 / 16.0));
+        assert_eq!(gamma(AVERAGE_RESET), 0.0);
+        assert_eq!(gamma(AVERAGE_RESET + 1), 1.0 / 16.0);
     }
 
     #[test]

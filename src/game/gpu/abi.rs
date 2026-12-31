@@ -258,10 +258,6 @@ kernels! {
     OwnSaveF32 = "own_save_f32",
     RiverSaveI16 = "river_save_i16",
     RiverSaveF32 = "river_save_f32",
-    OwnRegretsI16 = "own_regrets_i16",
-    OwnRegretsF32 = "own_regrets_f32",
-    RiverRegretsI16 = "river_regrets_i16",
-    RiverRegretsF32 = "river_regrets_f32",
     MergeI16 = "merge_i16",
     MergeF32 = "merge_f32",
 }
