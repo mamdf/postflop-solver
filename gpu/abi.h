@@ -35,7 +35,8 @@ enum {
 
 // A node of the flop or turn. Slots are vectors in `Params::reach` and `Params::cfv`, one per board.
 struct NodeDesc {
-    u64 store;   // first element of board 0 in the strategy and regret arrays
+    u64 store;   // first element of board 0 in the regret array
+    u64 sums;    // and in the strategy array, which can have a row less per node
     u32 scale;   // first scale of board 0
     u32 reach;   // reach slot of the opponent at this node
     u32 cfv;     // output slot, PFS_NONE when the node writes none
@@ -78,7 +79,7 @@ struct RiverOp {
     u16 cfv;                   // where the values go, PFS_NO_VECTOR when the node has none
     u16 acts[PFS_OP_ACTIONS];  // reach of each action (opponent) or its values (traverser)
     u64 regret, strat, scale;  // addresses of board 0
-    u32 step;                  // elements per board
+    u32 step;                  // regrets per board
     i32 lock;
     float af, aw, al, at;
 };
@@ -122,7 +123,8 @@ struct BoardDesc {
 
 struct Params {
     // Storage: u16 and i16, or f32. 16-bit regrets have a scale per warp. 16-bit strategies are
-    // fractions of the largest sum that a strategy can have, which is the same for every node.
+    // fractions of what the actions of a hand add up to, which is the same for every hand and node:
+    // the last action of a node is not stored, because it is what the others leave.
     u64 strat, regret, rscale;
     // Temporaries of the street being processed and of its parent. The river has no `reach`: when it
     // saves the values, that is where those of the roots go, by line and board (0: nowhere).
@@ -131,7 +133,7 @@ struct Params {
     u64 nodes, acts, slots, lines, boards;
     u64 constants;                // only for the host build
     u32 c_boards, c_lines, c_ops; // parts of the river program, in words
-    u32 pad;
+    u32 total;                    // of 16-bit strategies: traverser | opponent << 16. 0: none yet
     // Hand tables, indexed by `BoardDesc::tab` (see `tables.rs`). Positions are byte offsets in
     // arrays of 32-bit words.
     u64 cards_own, cards_opp;     // u32: 8 * c1 | 8 * c2 << 16

@@ -31,13 +31,18 @@ impl Row<'_> {
         self.node.arena[self.board]
     }
 
-    /// Its elements in the strategy and regret arrays of the device.
-    fn len(&self) -> usize {
-        self.actions * self.stride
+    /// Its elements in the regret array of the device.
+    fn regrets(&self) -> Range<usize> {
+        let len = self.actions * self.stride;
+        let at = self.node.store as usize + self.board * len;
+        at..at + len
     }
 
-    fn at(&self) -> usize {
-        self.node.store as usize + self.board * self.len()
+    /// The same for the strategy sums.
+    fn sums(&self, compressed: bool) -> Range<usize> {
+        let len = sum_rows(self.actions, compressed) * self.stride;
+        let at = self.node.sums as usize + self.board * len;
+        at..at + len
     }
 
     /// The scales of the chunks of its first `hands`. Those that the kernels never see are old.
@@ -64,6 +69,77 @@ impl Row<'_> {
         }
         to.chunks_exact_mut(hands).for_each(|row| merge(row, same));
     }
+
+    /// [`write`](Self::write) for 16-bit strategy sums, where the last action is what is left up to
+    /// `total`. The locked hands of `locks` have none.
+    fn write_sums(
+        &self,
+        values: &[u16],
+        to: &mut [u16],
+        same: &[(u16, u16)],
+        total: u32,
+        locks: &[f32],
+    ) {
+        let (na, hands) = (self.actions, to.len() / self.actions);
+        if na < 2 {
+            return self.write(values, to, same);
+        }
+        if self.order.len() < hands {
+            to.fill(0);
+        }
+        assert!(to.len() == na * hands && self.order.iter().all(|&hand| (hand as usize) < hands));
+        for (values, pair) in values.chunks_exact(2 * (na - 1)).zip(self.order.chunks(2)) {
+            for (k, &hand) in pair.iter().enumerate() {
+                let mut used = 0;
+                for a in 0..na - 1 {
+                    let x = values[2 * a + k];
+                    used += x as u32;
+                    // As in `write`.
+                    unsafe { *to.get_unchecked_mut(a * hands + hand as usize) = x };
+                }
+                let last = if is_locked(locks, hand as usize) {
+                    0
+                } else {
+                    total.saturating_sub(used)
+                };
+                to[(na - 1) * hands + hand as usize] = last as u16;
+            }
+        }
+        to.chunks_exact_mut(hands).for_each(|row| merge(row, same));
+    }
+}
+
+/// The most that the sums of a hand add up to at a node.
+fn most_sums(sums: &[u16], actions: usize) -> f64 {
+    let hands = sums.len() / actions;
+    let total = |hand| -> u32 { (0..actions).map(|a| sums[a * hands + hand] as u32).sum() };
+    (0..hands).map(total).max().unwrap_or(0) as f64
+}
+
+/// 16-bit strategy sums of a node as the device has them, where those of each hand add up to
+/// `u16::MAX`. A hand without any has the uniform strategy, except for the locked ones of `locks`.
+fn normalize_sums(sums: &[u16], actions: usize, locks: &[f32]) -> Vec<u16> {
+    let hands = sums.len() / actions;
+    let mut total = vec![0u32; hands];
+    for row in sums.chunks_exact(hands) {
+        total.iter_mut().zip(row).for_each(|(t, &x)| *t += x as u32);
+    }
+    let rows = sums.chunks_exact(hands).flat_map(|row| {
+        row.iter()
+            .zip(&total)
+            .enumerate()
+            .map(|(hand, (&x, &total))| match total {
+                0 if is_locked(locks, hand) => 0,
+                0 => u16::MAX / actions as u16,
+                _ => (x as f64 * u16::MAX as f64 / total as f64).round() as u16,
+            })
+    });
+    rows.collect()
+}
+
+/// If a hand has its strategy in the locks of a node, which are empty when there are none.
+fn is_locked(locks: &[f32], hand: usize) -> bool {
+    locks.get(hand).is_some_and(|x| x.is_sign_positive())
 }
 
 /// Gives the first hand of each pair of `same` the value of the second. Hands that differ in merged
@@ -99,6 +175,13 @@ fn parts<T, I>(
         assert!(end > start, "an item does not fit in a part");
         Some((start..end, part))
     })
+}
+
+/// An array of the device.
+#[derive(Clone, Copy)]
+enum Stored {
+    Regrets,
+    Sums,
 }
 
 /// Values of a node for all the hands of a player, which `finalize` keeps for some nodes.
@@ -153,30 +236,23 @@ impl GpuSolver {
     /// Hands that differ only in suits that the game merges get the mean of theirs, if they differ.
     pub fn load_state(&mut self, game: &PostFlopGame) -> Result<(), GpuError> {
         self.check_storage(game)?;
-        let mut total = [0.0; 2];
         if self.compressed {
-            for row in self.nodes().flatten() {
-                let scale = game.node_arena[row.arena() as usize]
-                    .lock()
-                    .strategy_scale();
-                total[row.player] = f64::max(total[row.player], scale as f64);
-            }
-            self.strat_total = total;
+            self.strat_total = self.sums_of(game);
         }
         for rows in self.nodes() {
             let rows: Vec<_> = rows.collect();
+            let (regrets, sums) = (rows[0].regrets(), rows[0].sums(self.compressed));
             if self.compressed {
-                let total = total[rows[0].player] as f32;
-                self.load(game, &rows, &self.strat, |node| {
-                    let ratio = if total > 0.0 {
-                        node.strategy_scale() / total
+                let any = self.sums_total(rows[0].player) > 0;
+                self.load(game, &rows, &self.strat, sums, |node, actions| {
+                    let sums = node.strategy_compressed();
+                    if any {
+                        normalize_sums(sums, actions, game.locking_strategy(node))
                     } else {
-                        0.0
-                    };
-                    let values = node.strategy_compressed().iter();
-                    values.map(|&x| (x as f32 * ratio + 0.5) as u16).collect()
+                        vec![0; sums.len()]
+                    }
                 })?;
-                self.load(game, &rows, &self.regret, |node| {
+                self.load(game, &rows, &self.regret, regrets, |node, _| {
                     node.regrets_compressed().to_vec()
                 })?;
                 let scales = rows.iter().flat_map(|row| {
@@ -187,34 +263,55 @@ impl GpuSolver {
                 let at = rows[0].node.scale as usize;
                 self.device.upload(&self.rscale, at, &scales)?;
             } else {
-                self.load(game, &rows, &self.strat, |node| node.strategy().to_vec())?;
-                self.load(game, &rows, &self.regret, |node| node.regrets().to_vec())?;
+                self.load(game, &rows, &self.strat, sums, |node, _| {
+                    node.strategy().to_vec()
+                })?;
+                self.load(game, &rows, &self.regret, regrets, |node, _| {
+                    node.regrets().to_vec()
+                })?;
             }
         }
         self.merge_hands(true)
     }
 
-    /// Uploads what `f` gives for the rows of a node.
+    /// What the 16-bit strategy sums of a hand of `game` add up to, for each player.
+    fn sums_of(&self, game: &PostFlopGame) -> [f64; 2] {
+        let rows: Vec<_> = self.nodes().flatten().collect();
+        let most = into_par_iter(0..rows.len()).map(|i| {
+            let node = game.node_arena[rows[i].arena() as usize].lock();
+            let unit = node.strategy_scale() as f64 / u16::MAX as f64;
+            let mut total = [0.0; 2];
+            total[rows[i].player] = most_sums(node.strategy_compressed(), rows[i].actions) * unit;
+            total
+        });
+        let most: Vec<[f64; 2]> = most.collect();
+        most.iter()
+            .fold([0.0; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])])
+    }
+
+    /// Uploads what `f` gives for the rows of a node, given their number of actions. The first one
+    /// goes to `at`, which can have less actions.
     fn load<T: Pod + Default>(
         &self,
         game: &PostFlopGame,
         rows: &[Row],
         to: &Buffer,
-        f: impl Fn(&PostFlopNode) -> Vec<T> + Sync + Send,
+        at: Range<usize>,
+        f: impl Fn(&PostFlopNode, usize) -> Vec<T> + Sync + Send,
     ) -> Result<(), GpuError> {
-        let len = rows[0].len();
-        let mut data = vec![T::default(); rows.len() * len];
-        into_par_chunks(&mut data, len).for_each(|(b, out)| {
+        let stored = at.len() / rows[0].stride;
+        let mut data = vec![T::default(); rows.len() * at.len()];
+        into_par_chunks(&mut data, at.len()).for_each(|(b, out)| {
             let row = &rows[b];
-            let values = f(&game.node_arena[row.arena() as usize].lock());
+            let values = f(&game.node_arena[row.arena() as usize].lock(), row.actions);
             let hands = values.len() / row.actions;
             for (i, &h) in row.order.iter().enumerate() {
-                for a in 0..row.actions {
-                    out[place(i, a, row.actions)] = values[a * hands + h as usize];
+                for a in 0..stored {
+                    out[place(i, a, stored)] = values[a * hands + h as usize];
                 }
             }
         });
-        self.device.upload(to, rows[0].at(), &data)
+        self.device.upload(to, at.start, &data)
     }
 
     fn check_storage(&self, game: &PostFlopGame) -> Result<(), GpuError> {
@@ -326,12 +423,12 @@ impl GpuSolver {
                 if first.bytes() == 0 {
                     continue;
                 }
-                let merge = |values: &Buffer, rscale: u64| {
+                let merge = |rows: u64, actions: usize, rscale: u64| {
                     let params = Params {
-                        strat: values.ptr() + element * node.store,
+                        strat: rows,
                         rscale,
                         same_own: first.ptr(),
-                        n_nodes: children.len() as u32,
+                        n_nodes: actions as u32,
                         sp: stride as u32,
                         ..Default::default()
                     };
@@ -344,10 +441,13 @@ impl GpuSolver {
                         constants: None,
                     })
                 };
-                merge(&self.strat, 0)?;
+                let sums = self.strat.ptr() + element * node.sums;
+                merge(sums, sum_rows(children.len(), self.compressed), 0)?;
                 if regrets {
                     let scales = self.rscale.ptr() + 4 * node.scale;
-                    merge(&self.regret, if self.compressed { scales } else { 0 })?;
+                    let scales = if self.compressed { scales } else { 0 };
+                    let regrets = self.regret.ptr() + element * node.store;
+                    merge(regrets, children.len(), scales)?;
                 }
             }
         }
@@ -372,12 +472,15 @@ impl GpuSolver {
     fn copy_strategies(&self, game: &PostFlopGame) -> Result<(), GpuError> {
         if self.compressed {
             let scale = self.strat_total.map(|total| total as f32);
-            self.copy(game, &self.strat, |row, node, values, same| {
-                row.write(values, node.strategy_compressed_mut(), same);
+            let total = [0, 1].map(|player| self.sums_total(player));
+            self.copy(game, Stored::Sums, |row, node, values, same| {
+                let locks = game.locking_strategy(node);
+                let to = node.strategy_compressed_mut();
+                row.write_sums(values, to, same, total[row.player], locks);
                 node.set_strategy_scale(scale[row.player]);
             })
         } else {
-            self.copy(game, &self.strat, |row, node, values, same| {
+            self.copy(game, Stored::Sums, |row, node, values, same| {
                 row.write(values, node.strategy_mut(), same);
             })
         }
@@ -388,7 +491,7 @@ impl GpuSolver {
         let unit = self.save_unit().recip();
         if self.compressed {
             let scales = self.scales()?;
-            self.copy(game, &self.regret, |row, node, values, same| {
+            self.copy(game, Stored::Regrets, |row, node, values, same| {
                 row.write(values, node.cfvalues_compressed_mut(), same);
                 // The largest is that of the whole row, with the padding.
                 let scale = row
@@ -399,7 +502,7 @@ impl GpuSolver {
                 node.set_cfvalue_scale(scale * unit);
             })
         } else {
-            self.copy(game, &self.regret, |row, node, values, same| {
+            self.copy(game, Stored::Regrets, |row, node, values, same| {
                 row.write(values, node.cfvalues_mut(), same);
                 node.cfvalues_mut().iter_mut().for_each(|x| *x *= unit);
             })
@@ -409,7 +512,7 @@ impl GpuSolver {
     fn copy_regrets(&self, game: &PostFlopGame) -> Result<(), GpuError> {
         if self.compressed {
             let scales = self.scales()?;
-            self.copy(game, &self.regret, |row, node, values: &[i16], same| {
+            self.copy(game, Stored::Regrets, |row, node, values: &[i16], same| {
                 // The CPU has a single scale.
                 let scales = row.scales(&scales, row.order.len());
                 let whole = scales.iter().copied().fold(0.0, f32::max);
@@ -425,7 +528,7 @@ impl GpuSolver {
                 node.set_regret_scale(whole);
             })
         } else {
-            self.copy(game, &self.regret, |row, node, values, same| {
+            self.copy(game, Stored::Regrets, |row, node, values, same| {
                 row.write(values, node.regrets_mut(), same);
             })
         }
@@ -437,16 +540,26 @@ impl GpuSolver {
         Ok(scales)
     }
 
-    /// Hands `f` each row of `from`, with its node and the hands that play the same there, as for
+    /// Hands `f` each row of an array, with its node and the hands that play the same there, as for
     /// [`merge`].
     fn copy<T: Pod>(
         &self,
         game: &PostFlopGame,
-        from: &Buffer,
+        what: Stored,
         f: impl Fn(&Row, &mut PostFlopNode, &[T], &[(u16, u16)]) + Sync + Send,
     ) -> Result<(), GpuError> {
-        let rows = self.nodes().flatten();
-        let rows = parts::<T, _>(rows.map(|row| (row.at(), row.len(), row)));
+        let from = match what {
+            Stored::Regrets => &self.regret,
+            Stored::Sums => &self.strat,
+        };
+        let rows = self.nodes().flatten().map(|row| {
+            let at = match what {
+                Stored::Regrets => row.regrets(),
+                Stored::Sums => row.sums(self.compressed),
+            };
+            (at.start, at.len(), row)
+        });
+        let rows = parts::<T, _>(rows);
         self.device.stream(from, rows, |rows, values: &[T]| {
             into_par_iter(0..rows.len()).for_each(|i| {
                 let (at, row) = &rows[i];

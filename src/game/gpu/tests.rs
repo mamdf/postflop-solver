@@ -179,8 +179,14 @@ fn check_games([mut cpu, mut gpu]: [PostFlopGame; 2], config: &GpuConfig) {
                 let (mut x, y) = (storage(&x, compressed), storage(&y, compressed));
                 clear_blocked_hands(&mut x, &y, actions);
                 let (regrets, strategy) = (distance(&x[0], &y[0]), distance(&x[1], &y[1]));
+                // The last action takes the rounding of the others.
+                let others = if compressed {
+                    actions as f32 / 2.0
+                } else {
+                    1.0
+                };
                 assert!(
-                    regrets < step && strategy < step,
+                    regrets < step && strategy < step * others.max(1.0),
                     "iteration {t}, player {player}, node {i}: {regrets:e} {strategy:e}"
                 );
             }
@@ -246,8 +252,9 @@ fn check_solved(cpu: &PostFlopGame, gpu: &PostFlopGame) {
     assert!(cpu.is_solved() && gpu.is_solved());
     let compressed = cpu.is_compression_enabled();
     assert!(cpu.storage1 == gpu.storage1, "the strategies differ");
-    // Here a rounding error is not relative to a sum over the iterations.
-    let step = if compressed { 4e-5 } else { 1e-5 };
+    // Here a rounding error is not relative to a sum over the iterations. With 16 bits most of it
+    // is a step of 3.1e-5, and the rest depends on the strategies: up to 2.2e-5 with random ones.
+    let step = if compressed { 6e-5 } else { 1e-5 };
     let mut found = [0; 3];
     for (i, (x, y)) in cpu.node_arena.iter().zip(&gpu.node_arena).enumerate() {
         let (x, y) = (x.lock(), y.lock());
